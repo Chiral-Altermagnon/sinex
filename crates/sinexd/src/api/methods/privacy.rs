@@ -25,6 +25,14 @@ impl Api {
                 class,
                 action,
             } => {
+                if action.is_none()
+                    && field.is_none()
+                    && matcher.as_deref().is_none_or(|kind| kind == "all")
+                {
+                    return Err(Error::bad_value(
+                        "a whole-payload privacy rule requires an explicit action",
+                    ));
+                }
                 let class = privacy::parse_class(class.as_deref().unwrap_or("open"))?;
                 let action = privacy::Action::parse(action.as_deref().unwrap_or("mask"))?;
                 let rule = privacy::NewRule {
@@ -53,20 +61,6 @@ impl Api {
             Request::PrivacyClass { source, class } => {
                 let class = privacy::parse_class(&class)?;
                 let mut conn = self.acquire(caller).await?;
-                if actor != "operator" {
-                    let current = privacy::load(&mut conn, std::iter::once(source.as_str()))
-                        .await?
-                        .minimum_classes
-                        .get(&source)
-                        .copied()
-                        .unwrap_or_default();
-                    if class < current {
-                        return Err(Error::refused(format!(
-                            "{source}'s minimum class is {}; lowering it weakens protection, which only the operator token may do",
-                            privacy::class_name(current)
-                        )));
-                    }
-                }
                 crate::request_deadline::finish_read(&mut conn).await?;
                 let seq = privacy::set_source_class(&mut conn, &source, class, actor).await?;
                 json!({ "source": source, "class": privacy::class_name(class), "seq": seq,
