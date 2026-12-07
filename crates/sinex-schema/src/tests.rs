@@ -206,6 +206,15 @@ async fn plain_names_step_reaches_the_described_schema_and_keeps_compressed_rows
         "CREATE OR REPLACE FUNCTION registry.keep_definition() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'kind definitions and owners are immutable'; END $$",
         "DROP INDEX core.blob_extents_deleting, core.blobs_deleting",
         "CREATE INDEX events_parents_idx ON core.events USING gin (parents) WITH (fastupdate = off) WHERE parents IS NOT NULL",
+        "DROP TABLE raw.waiting_histories",
+        "DROP TABLE raw.bindings",
+        "CREATE TABLE raw.bindings (
+  binding text PRIMARY KEY,
+  source text NOT NULL,
+  input text NOT NULL,
+  settings jsonb NOT NULL,
+  updated_at timestamptz NOT NULL DEFAULT now()
+)",
         "DELETE FROM sinex_schema.applied",
         "INSERT INTO sinex_schema.applied (version) VALUES (40)",
     ] {

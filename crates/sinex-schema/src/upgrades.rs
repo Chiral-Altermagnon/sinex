@@ -118,6 +118,10 @@ pub(crate) const STEPS: &[Step] = &[
         name: "one_position_table",
         statements: one_position_table,
     },
+    Step::Sql {
+        name: "waiting_histories",
+        statements: waiting_histories,
+    },
 ];
 
 /// Every commit-order reader's position moves to `core.consumer_positions`,
@@ -142,6 +146,18 @@ fn one_position_table() -> Vec<String> {
     ]
     .map(String::from)
     .to_vec()
+}
+
+/// When each binding was first recorded, and the existing bytes of newly
+/// found inputs waiting to be accepted. Bindings recorded before this step
+/// count as found when it runs: everything they held was already read. Upgrade
+/// tests mark a current schema as older, so the step finds its objects present.
+fn waiting_histories() -> Vec<String> {
+    vec![
+        "ALTER TABLE raw.bindings ADD COLUMN IF NOT EXISTS found_at timestamptz NOT NULL DEFAULT now()"
+            .into(),
+        crate::tables::WAITING_HISTORIES.replacen("CREATE TABLE", "CREATE TABLE IF NOT EXISTS", 1),
+    ]
 }
 
 /// A derivation's selection is its version. The build that ran it is on each
