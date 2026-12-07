@@ -29,7 +29,7 @@ pub const SPEC: SourceSpec = SourceSpec {
     expect: Expectation::Export,
     purpose: "sleep sessions and their phases",
     parser: "sleep-as-android",
-    parser_version: 3,
+    parser_version: 4,
     event_types: &["health.record"],
     framer: Framer::export(frame, Framing::Csv),
     ..SourceSpec::DEFAULT
@@ -198,9 +198,17 @@ fn naive(raw: &str) -> Result<Timestamp, RecordError> {
     let (Some(Ok(h)), Some(Ok(m))) = (c.next(), c.next()) else {
         return Err(RecordError::new(bad()));
     };
-    let s = c.next().and_then(Result::ok).unwrap_or(0);
-    let month = time::Month::try_from(month as u8).record_with(bad)?;
-    let date = time::Date::from_calendar_date(year, month, day as u8).record_with(bad)?;
+    let s = match (c.next(), c.next()) {
+        (None, _) => 0,
+        (Some(Ok(s)), None) => s,
+        _ => return Err(RecordError::new(bad())),
+    };
+    let month = u8::try_from(month)
+        .ok()
+        .and_then(|m| time::Month::try_from(m).ok())
+        .record_with(bad)?;
+    let day = u8::try_from(day).record_with(bad)?;
+    let date = time::Date::from_calendar_date(year, month, day).record_with(bad)?;
     let time = time::Time::from_hms(h, m, s).record_with(bad)?;
     Ok(Timestamp(
         time::PrimitiveDateTime::new(date, time).assume_utc(),
