@@ -201,6 +201,7 @@ impl Ingest {
             )
             .await?
         };
+        let mut writer_read = None;
         let checked = if let Err(check) = registered_source {
             Err(check)
         } else if let Some(reason) = configuration {
@@ -242,6 +243,21 @@ impl Ingest {
                     .events(producer, source.as_ref(), events, failures, false)
                     .await
                     .map(|records| (None, records)),
+                Ok(Ingress::Write {
+                    source,
+                    planned_read,
+                    events,
+                    failures,
+                    ..
+                }) => match self.check_planned_read(producer, planned_read).await {
+                    Ok(remainder) => {
+                        writer_read = Some(remainder);
+                        self.events(producer, source.as_ref(), events, failures, false)
+                            .await
+                            .map(|records| (None, records))
+                    }
+                    Err(check) => Err(check),
+                },
                 Ok(chunk @ Ingress::Chunk { .. }) => self
                     .receive_chunk(producer, chunk)
                     .await
@@ -302,8 +318,41 @@ impl Ingest {
         if let BatchKind::Ingress(frame) = &mut batch.kind {
             frame.content_hash = Some(content_hash.clone());
         }
-        match self.writer.submit(Priority::Live, batch).await {
+        let precondition = match writer_read {
+            Some(remainder) if matches!(&batch.kind, BatchKind::Ingress(frame) if frame.refusal.is_none()) => {
+                Some(crate::writer::unchanged_since(
+                    remainder,
+                    Some(self.readable_classes(producer)),
+                ))
+            }
+            _ => None,
+        };
+        let submitted = match precondition {
+            Some(precondition) => {
+                self.writer
+                    .submit_checked(
+                        Priority::Live,
+                        batch,
+                        std::sync::Arc::new(|| Ok(())),
+                        Some(precondition),
+                    )
+                    .await
+            }
+            None => self.writer.submit(Priority::Live, batch).await,
+        };
+        match submitted {
             Ok(_) => {}
+            // A planned write whose read changed: recorded as a conflict, so a
+            // retry of this frame gets the same answer and commits nothing.
+            Err(WriteError::Stale(reason)) if precondition_frame(decoded.as_ref().ok()) => {
+                let mut refused = self
+                    .refusal(run, producer, &name, details, Check::Stale(reason))
+                    .await?;
+                if let BatchKind::Ingress(frame) = &mut refused.kind {
+                    frame.content_hash = Some(content_hash.clone());
+                }
+                self.writer.submit(Priority::Live, refused).await?;
+            }
             Err(
                 error @ (WriteError::Unavailable(_)
                 | WriteError::StorageRefused(_)
@@ -386,6 +435,7 @@ impl Ingest {
             Check::Bytes(reason) => (FrameRefusal::Bytes, reason),
             Check::Malformed(reason) => (FrameRefusal::Malformed, reason),
             Check::Configuration(reason) => (FrameRefusal::Configuration, reason),
+            Check::Stale(reason) => (FrameRefusal::Conflict, reason),
             Check::Unavailable(reason) => {
                 return Err(Error::new(command_surface::FailureKind::NotRunning, reason));
             }
@@ -396,9 +446,14 @@ impl Ingest {
             details.event_types = frame_event_types(frame);
         }
         if kind == FrameRefusal::Content
-            && let Some(Ingress::Events {
-                events, failures, ..
-            }) = frame
+            && let Some(
+                Ingress::Events {
+                    events, failures, ..
+                }
+                | Ingress::Write {
+                    events, failures, ..
+                },
+            ) = frame
         {
             let mut locations: Vec<_> = events
                 .iter()
@@ -442,6 +497,97 @@ impl Ingest {
             }
         }
         Ok(batch)
+    }
+
+    /// Check a frame's planned read up to a recent position on the ingress's
+    /// own connection, within [`PLANNED_READ_OUTSIDE_CHECK`], and return what
+    /// remains for the writer: the same scopes from that position on. A read
+    /// too old to check in time is refused as stale. Scopes may name only
+    /// kinds the producer reads, at most [`PLANNED_READ_SCOPES`] of them, and
+    /// only readings of classes it reads count.
+    async fn check_planned_read(
+        &mut self,
+        producer: &str,
+        read: &sinex_model::planned_read::PlannedRead,
+    ) -> Result<sinex_model::planned_read::PlannedRead, Check> {
+        if read.scopes.len() > PLANNED_READ_SCOPES {
+            return Err(Check::Refused(format!(
+                "a planned read has at most {PLANNED_READ_SCOPES} scopes; this one has {}",
+                read.scopes.len()
+            )));
+        }
+        if read.scopes.iter().any(|scope| {
+            scope.kind.contains('\0')
+                || scope.field.iter().any(|part| part.contains('\0'))
+                || scope.values.iter().any(|value| value.contains('\0'))
+        }) {
+            return Err(Check::Malformed(
+                "a planned read's scope contains NUL".into(),
+            ));
+        }
+        let grant = self.grants.get(producer);
+        for scope in &read.scopes {
+            if !grant.is_some_and(|grant| grant.kind(&scope.kind)) {
+                return Err(Check::Configuration(format!(
+                    "the planned read names {}, which the producer cannot read",
+                    scope.kind
+                )));
+            }
+        }
+        let classes = self.readable_classes(producer);
+        if classes.is_empty() {
+            return Err(Check::Configuration(
+                "a planned read needs a grant to read some class".into(),
+            ));
+        }
+        let mut tx = sqlx::Connection::begin(&mut self.conn)
+            .await
+            .map_err(|error| planned_read_failure(error.into()))?;
+        let changes = sinex_store::payloads::changed_since_read_within(
+            &mut tx,
+            read,
+            Some(&classes),
+            PLANNED_READ_OUTSIDE_CHECK,
+        )
+        .await
+        .map_err(planned_read_failure)?;
+        let _ = tx.rollback().await;
+        match changes {
+            None => Err(Check::Stale(format!(
+                "the planned read's position {} is too old to check within {} ms; read again",
+                read.position,
+                PLANNED_READ_OUTSIDE_CHECK.as_millis()
+            ))),
+            Some(changes) => match crate::writer::stale_reason(&changes, read.position) {
+                Some(reason) => Err(Check::Stale(reason)),
+                None => Ok(sinex_model::planned_read::PlannedRead {
+                    position: changes.head.max(read.position),
+                    scopes: read.scopes.clone(),
+                }),
+            },
+        }
+    }
+
+    /// The classes of readings the producer can read, as stored. Sealed
+    /// readings never count: their fields are not to be probed through a
+    /// conflict answer.
+    fn readable_classes(&self, producer: &str) -> Vec<String> {
+        self.grants
+            .get(producer)
+            .map(|grant| {
+                grant
+                    .classes
+                    .iter()
+                    .filter(|class| **class != sinex_model::Class::Sealed)
+                    .map(|class| {
+                        serde_json::to_value(class)
+                            .ok()
+                            .and_then(|value| value.as_str().map(str::to_owned))
+                            .unwrap_or_default()
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     async fn configuration(&mut self, producer: &str) -> Result<Option<String>> {
@@ -825,8 +971,21 @@ impl Ingest {
     }
 }
 
+/// The most scopes one planned read may have. Each scope is one statement
+/// in the check, inside the writer's transaction for its recent part.
+const PLANNED_READ_SCOPES: usize = 64;
+
+/// How long the ingress spends checking a planned read before the writer
+/// sees it. A read older than this can check is refused as stale.
+const PLANNED_READ_OUTSIDE_CHECK: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Whether a frame's admission carries a planned read.
+fn precondition_frame(frame: Option<&Ingress>) -> bool {
+    matches!(frame, Some(Ingress::Write { .. }))
+}
+
 fn assigned_orders(frame: Option<&Ingress>, records: &[RecordOutcome]) -> Vec<EventId> {
-    let Some(Ingress::Events { events, .. }) = frame else {
+    let Some(Ingress::Events { events, .. } | Ingress::Write { events, .. }) = frame else {
         return Vec::new();
     };
     let stored = records.iter().flat_map(|record| match record {
@@ -854,7 +1013,7 @@ fn sealed(privacy: &sinex_store::privacy::RuleSet) -> bool {
 fn built_in_source(frame: Option<&Ingress>) -> Option<&sinex_model::SourceRef> {
     match frame? {
         Ingress::Material { material, .. } => Some(&material.source),
-        Ingress::Events { source, .. } => source.as_ref(),
+        Ingress::Events { source, .. } | Ingress::Write { source, .. } => source.as_ref(),
         Ingress::ReplaySequence { sequence, .. } => Some(&sequence.source),
         _ => None,
     }
@@ -875,7 +1034,7 @@ fn frame_event_types(frame: Option<&Ingress>) -> Vec<String> {
                 vec![<sinex_model::event_types::signal::ReportReceived as sinex_model::EventPayload>::EVENT_TYPE.into()]
             }
         }
-        Some(Ingress::Events { events, .. }) => events
+        Some(Ingress::Events { events, .. } | Ingress::Write { events, .. }) => events
             .iter()
             // PostgreSQL JSONB cannot represent NUL; diagnostic names use a visible escape.
             .map(|event| event.kind.name.replace('\0', "\\0"))
@@ -885,6 +1044,26 @@ fn frame_event_types(frame: Option<&Ingress>) -> Vec<String> {
     names.sort();
     names.dedup();
     names
+}
+
+/// A database error met while checking a planned read: a lost connection
+/// or a transient server state is checked again on redelivery; any other
+/// error would recur on every delivery, so it is the frame's refusal.
+fn planned_read_failure(error: sinex_store::Error) -> Check {
+    use sinex_store::failure::AdmissionDatabaseFailure as Failure;
+    match sinex_store::failure::admission_database_failure(&error) {
+        Some(Failure::Unavailable(_) | Failure::Cancelled(_)) => {
+            Check::Unavailable(error.to_string())
+        }
+        Some(
+            Failure::InvalidData(code) | Failure::Content(code) | Failure::Internal(Some(code)),
+        ) => Check::Refused(format!(
+            "the planned read could not be checked (SQLSTATE {code})"
+        )),
+        Some(Failure::Internal(None)) | None => {
+            Check::Refused("the planned read could not be checked".into())
+        }
+    }
 }
 
 #[derive(Clone, Debug, thiserror::Error)]
@@ -898,6 +1077,9 @@ pub(crate) enum Check {
     Malformed(String),
     #[error("{0}")]
     Configuration(String),
+    /// What a planned write read changed under it; recorded as a conflict.
+    #[error("{0}")]
+    Stale(String),
     /// Sinex could not check it now; it is delivered again.
     #[error("{0}")]
     Unavailable(String),
@@ -943,6 +1125,7 @@ impl Check {
             | Self::Bytes(reason)
             | Self::Malformed(reason)
             | Self::Configuration(reason) => WriteError::Refused(reason),
+            Self::Stale(reason) => WriteError::Stale(reason),
             Self::Unavailable(error) => WriteError::Unavailable(error),
         }
     }

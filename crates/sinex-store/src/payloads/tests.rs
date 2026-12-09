@@ -78,3 +78,252 @@ fn index_visits(node: &Value, index: &str) -> f64 {
         .map(|child| index_visits(child, index))
         .sum::<f64>()
 }
+
+/// A planned read reports exactly the readings of its scopes admitted, archived or
+/// restored after its position: new matches, archived matches, and nothing
+/// of another kind, value or earlier position.
+#[devkit::test]
+async fn a_planned_read_reports_what_changed_in_its_scopes_after_its_position(
+    db: devkit::pg::TestDatabase,
+) {
+    use sinex_model::planned_read::{PlannedRead, Test};
+    let mut conn = PgConnection::connect(&db.url(None)).await.unwrap();
+    async fn reading(conn: &mut PgConnection, kind: &str, seq: i64, payload: Value) -> uuid::Uuid {
+        sqlx::query_scalar(
+            "INSERT INTO core.events (id,event_type,source,run_id,material_id,record_offset,ts_quality,commit_seq,payload,reading_order,record_hash)
+             VALUES (uuidv7(),$1,'fixture.planned',uuidv7(),uuidv7(),0,'unknown',$2,$3,1,decode(repeat('01',32),'hex'))
+             RETURNING id",
+        )
+        .bind(kind)
+        .bind(seq)
+        .bind(payload)
+        .fetch_one(conn)
+        .await
+        .unwrap()
+    }
+    let kind = "fixture.note";
+    let first = reading(
+        &mut conn,
+        kind,
+        1,
+        serde_json::json!({"root":"a","slots":["s1"]}),
+    )
+    .await;
+    reading(
+        &mut conn,
+        kind,
+        2,
+        serde_json::json!({"root":"b","slots":["s2"]}),
+    )
+    .await;
+    let mut planned_read = PlannedRead::new(2);
+    planned_read.read(kind, &["root"], &["a".into()], Test::Equals);
+    planned_read.read(kind, &["slots"], &["s3".into()], Test::Contains);
+    assert_eq!(
+        changed_since_read(&mut conn, &planned_read, None)
+            .await
+            .unwrap()
+            .readings,
+        []
+    );
+
+    let qualifying = reading(
+        &mut conn,
+        kind,
+        3,
+        serde_json::json!({"root":"c","slots":["s0","s3"]}),
+    )
+    .await;
+    reading(
+        &mut conn,
+        kind,
+        4,
+        serde_json::json!({"root":"z","slots":["s4"]}),
+    )
+    .await;
+    reading(
+        &mut conn,
+        "fixture.other",
+        5,
+        serde_json::json!({"root":"a","slots":["s3"]}),
+    )
+    .await;
+    sqlx::query(
+        "INSERT INTO audit.archive_changes(change_seq,event_id,commit_seq,archived,reason) VALUES (1,$1,6,true,'archive')",
+    )
+    .bind(first)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    let expected = vec![
+        sinex_model::EventId(qualifying),
+        sinex_model::EventId(first),
+    ];
+    assert_eq!(
+        changed_since_read(&mut conn, &planned_read, None)
+            .await
+            .unwrap()
+            .readings,
+        expected
+    );
+    // Readings of classes the caller cannot read do not count.
+    assert_eq!(
+        changed_since_read(&mut conn, &planned_read, Some(&["guarded".into()]))
+            .await
+            .unwrap()
+            .readings,
+        []
+    );
+    planned_read.position = 6;
+    assert_eq!(
+        changed_since_read(&mut conn, &planned_read, None)
+            .await
+            .unwrap()
+            .readings,
+        []
+    );
+}
+
+/// A tombstone after the position counts though its payload is gone, and a
+/// position this store has not reached is another history.
+#[devkit::test]
+async fn a_planned_read_sees_tombstones_and_positions_ahead_of_the_store(
+    db: devkit::pg::TestDatabase,
+) {
+    use sinex_model::planned_read::{PlannedRead, Test};
+    let mut conn = PgConnection::connect(&db.url(None)).await.unwrap();
+    sqlx::query("UPDATE core.counters SET value = 10 WHERE name = 'commit_seq'")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let mut read = PlannedRead::new(2);
+    read.read("fixture.note", &["root"], &["a".into()], Test::Equals);
+    let before = changed_since_read(&mut conn, &read, None).await.unwrap();
+    assert_eq!(before.tombstoned, 0);
+    for (kind, seq) in [
+        ("fixture.other", 3),
+        ("fixture.note", 1),
+        ("fixture.note", 4),
+    ] {
+        sqlx::query("INSERT INTO core.event_tombstones(event_id,source,event_type,operation_id,commit_seq,original_commit_seq,class) VALUES(uuidv7(),'fixture',$1,uuidv7(),$2,1,'open')")
+            .bind(kind)
+            .bind(seq)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+    }
+    let changes = changed_since_read(&mut conn, &read, None).await.unwrap();
+    assert_eq!(
+        changes.tombstoned, 1,
+        "only the scope's kind after the position"
+    );
+    assert!(!changes.unchanged());
+    assert_eq!(
+        changed_since_read(&mut conn, &read, Some(&["guarded".into()]))
+            .await
+            .unwrap()
+            .tombstoned,
+        0
+    );
+    let head = crate::query::current_seq(&mut conn).await.unwrap();
+    let mut ahead = PlannedRead::new(head + 1);
+    ahead.read("fixture.note", &["root"], &["a".into()], Test::Equals);
+    assert!(
+        changed_since_read(&mut conn, &ahead, None)
+            .await
+            .unwrap()
+            .ahead
+    );
+}
+
+/// The check reads only the changes after the position it is given: with a
+/// hundred thousand archive changes before it, the index scan over archive
+/// changes returns the one after it. With a budget too short for the whole
+/// gap, the check gives up instead of running on.
+#[devkit::test]
+async fn a_planned_read_check_reads_only_changes_after_its_position(db: devkit::pg::TestDatabase) {
+    use sinex_model::planned_read::{PlannedRead, Test};
+    let mut conn = PgConnection::connect(&db.url(None)).await.unwrap();
+    conn.execute(
+        "CREATE TEMP TABLE gap AS SELECT n, uuidv7() AS id FROM generate_series(1,100000) n;
+         INSERT INTO core.events (id,event_type,source,run_id,material_id,record_offset,ts_quality,commit_seq,payload,reading_order,record_hash)
+         SELECT id,'fixture.note','fixture.gap',uuidv7(),uuidv7(),0,'unknown',n,
+           jsonb_build_object('root','r'||n),1,decode(repeat('01',32),'hex')
+         FROM gap;
+         INSERT INTO audit.archive_changes(change_seq,event_id,commit_seq,archived,reason)
+         SELECT n, id, 100000+n, true, 'archive' FROM gap;
+         INSERT INTO audit.archive_changes(change_seq,event_id,commit_seq,archived,reason)
+         SELECT 100001, id, 200001, false, 'restore' FROM gap WHERE n = 7;
+         ANALYZE core.events; ANALYZE audit.archive_changes",
+    )
+    .await
+    .unwrap();
+    let mut read = PlannedRead::new(200000);
+    read.read("fixture.note", &["root"], &["r7".into()], Test::Equals);
+    let changes = changed_since_read(&mut conn, &read, None).await.unwrap();
+    assert_eq!(changes.readings.len(), 1);
+    let explain_text = format!(
+        "EXPLAIN (ANALYZE, FORMAT JSON, TIMING OFF) {}",
+        include_str!("changed_since_read.sql")
+    );
+    let explain = |position: i64, read: &PlannedRead| {
+        sqlx::query_scalar::<_, Value>(&explain_text)
+            .bind(position)
+            .bind(serde_json::to_value(&read.scopes).unwrap())
+            .bind(None::<Vec<String>>)
+    };
+    let plan = explain(200000, &read).fetch_one(&mut conn).await.unwrap();
+    assert!(
+        relation_rows(&plan[0]["Plan"], "archive_changes") <= 1.0,
+        "{plan}"
+    );
+    // Sixty-four scopes scan the gap once, not once each.
+    let mut wide = PlannedRead::new(100000);
+    wide.read("fixture.note", &["root"], &["r7".into()], Test::Equals);
+    for n in 0..63 {
+        let field = format!("f{n}");
+        wide.read(
+            "fixture.note",
+            &[field.as_str()],
+            &["x".into()],
+            Test::Equals,
+        );
+    }
+    assert_eq!(wide.scopes.len(), 64);
+    let changes = changed_since_read(&mut conn, &wide, None).await.unwrap();
+    assert_eq!(changes.readings.len(), 1);
+    let plan = explain(100000, &wide).fetch_one(&mut conn).await.unwrap();
+    assert!(
+        relation_rows(&plan[0]["Plan"], "archive_changes") <= 100001.0,
+        "{plan}"
+    );
+    // The budget bounds the whole check, however many scopes it has: a gap
+    // that one scan cannot finish within it gives up after about the
+    // budget, where a statement per scope would take sixty-six budgets.
+    let budget = std::time::Duration::from_millis(25);
+    let mut old = wide.clone();
+    old.position = 0;
+    let mut tx = conn.begin().await.unwrap();
+    let started = std::time::Instant::now();
+    let within = changed_since_read_within(&mut tx, &old, None, budget)
+        .await
+        .unwrap();
+    let took = started.elapsed();
+    assert_eq!(within, None, "the whole gap does not fit the budget");
+    assert!(took < budget * 20, "the check took {took:?}");
+}
+
+/// Rows the plan's scans of `relation` returned.
+fn relation_rows(node: &Value, relation: &str) -> f64 {
+    let own = if node["Relation Name"] == relation {
+        node["Actual Rows"].as_f64().unwrap_or(0.0) * node["Actual Loops"].as_f64().unwrap_or(1.0)
+    } else {
+        0.0
+    };
+    own + node["Plans"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|child| relation_rows(child, relation))
+        .sum::<f64>()
+}

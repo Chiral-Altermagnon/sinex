@@ -16,6 +16,7 @@ pub mod kinds;
 pub mod lifecycle;
 pub mod manifest;
 pub mod payload;
+pub mod planned_read;
 pub mod presentation;
 pub mod privacy;
 pub mod query_definition;

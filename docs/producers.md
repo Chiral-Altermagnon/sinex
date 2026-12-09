@@ -165,11 +165,46 @@ It then behaves as follows:
 
 ### Application writes
 
-The current ingress registers kinds and materials, admits frames of readings
-with parent citations, and records frame receipts. Frame retry by itself cannot
-replace a complete keyed result or prove that a read used to plan a write is
-still current. Core derivations use a separate, in-daemon batch for that
-purpose. Its availability in the daemon does not make it a public capability.
+The ingress registers kinds and materials, admits frames of readings with
+parent citations, and records frame receipts. A **Write** frame carries the
+[planned read](vocabulary.md#admission-and-storage) its events were computed
+from: a commit position and the scopes of readings the producer read, each a
+kind it may read selected by the text or array at a payload path. Admission
+refuses the frame as a conflict, committing nothing, when a reading of a class
+the producer can read was admitted, archived or restored in a scope after the
+position; the refusal is the frame's recorded answer, so a retry of the same
+frame gets it again and the producer reads again under a new frame name.
+
+What a scope sees. It sees every reading of its kind admitted after the
+position whose text or array at its path matches, and every archive or
+restore of such a reading, which covers a replay superseding one (the replay
+archives the old reading and admits the new). A tombstone deletes the
+reading's payload, so whether it matched is unknowable: any tombstone of a
+scope's kind after the position refuses the write. A scope does not see
+readings of other kinds, readings of classes the producer cannot read, sealed
+readings (their fields are never probed through a refusal), or the release
+of a reading's owned bytes, which changes stored bytes and not the reading.
+A position after the store's last commit refuses the write: it was read from
+another history, as after a restore from an older backup. Sinex keeps no
+restore epoch, so a position from before such a restore that the restored
+store has passed again cannot be told apart; a producer reads again after a
+restore.
+
+Bounds. A planned read has at most 64 scopes. The ingress checks it on its
+own connection up to its latest commit within 2 seconds and refuses a read
+too old to check in that time as stale; the writer checks only what was
+committed after that, within 250 milliseconds, refusing as stale beyond it.
+Each check is one statement over the changes after its position, read once
+for all scopes, so the limit bounds the whole check: the writer's transaction
+is held for at most 250 milliseconds by a planned read, whatever position a
+producer sends. A refusal names up to ten changed readings and counts the
+rest. A scope whose kind, path or values contain NUL, which stored text cannot
+hold, is refused as malformed; a check the database rejects for its data is
+refused, and only a database that cannot be reached delays the frame to its
+next delivery.
+Replacing a complete keyed result is not yet public: core derivations use a
+separate, in-daemon batch for that, and its availability in the daemon does
+not make it a public capability.
 
 The target public contract uses the existing admission and operation owners.
 An application reads a fixed context and submits its input references and

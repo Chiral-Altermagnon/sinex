@@ -154,3 +154,87 @@ pub async fn history(
     .fetch_all(&mut *conn)
     .await?)
 }
+
+/// What changed under a planned read since its position.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReadChanges {
+    /// The store's last commit position when the check ran.
+    pub head: i64,
+    /// Readings in a scope admitted, archived or restored after the position,
+    /// in the order of their first such change.
+    pub readings: Vec<sinex_model::EventId>,
+    /// Tombstones of a scope's kind after the position. Their payloads are
+    /// gone, so any of them counts: whether it was in a scope is unknowable.
+    pub tombstoned: u64,
+    /// The position is after this store's last commit: it was read from
+    /// another history (a store restored from an older backup since).
+    pub ahead: bool,
+}
+
+impl ReadChanges {
+    pub fn unchanged(&self) -> bool {
+        self.readings.is_empty() && self.tombstoned == 0 && !self.ahead
+    }
+}
+
+/// What changed under `read` after its position: readings of its scopes
+/// admitted, archived or restored, tombstones of its kinds, or a position
+/// this store has not reached. With `classes`, only readings and tombstones
+/// of those classes count. One statement does the whole check, so a
+/// statement timeout bounds all of it; its work is proportional to the
+/// changes after the position, scanned once for all scopes.
+pub async fn changed_since_read(
+    conn: &mut PgConnection,
+    read: &sinex_model::planned_read::PlannedRead,
+    classes: Option<&[String]>,
+) -> Result<ReadChanges> {
+    let scopes = serde_json::to_value(&read.scopes).expect("scopes serialize");
+    let row = sqlx::query_file!(
+        "src/payloads/changed_since_read.sql",
+        read.position,
+        scopes,
+        classes as Option<&[String]>
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(ReadChanges {
+        head: row.head,
+        readings: row.readings.into_iter().map(sinex_model::EventId).collect(),
+        tombstoned: u64::try_from(row.tombstoned).unwrap_or_default(),
+        ahead: row.head < read.position,
+    })
+}
+
+/// [`changed_since_read`] within `budget`, inside the caller's transaction:
+/// `None` when the check took longer. A statement cancelled by the budget
+/// aborts the transaction, so the caller rolls back; otherwise the
+/// transaction's statement timeout is as it was.
+pub async fn changed_since_read_within(
+    conn: &mut PgConnection,
+    read: &sinex_model::planned_read::PlannedRead,
+    classes: Option<&[String]>,
+    budget: std::time::Duration,
+) -> Result<Option<ReadChanges>> {
+    let previous: String =
+        sqlx::query_scalar!(r#"SELECT current_setting('statement_timeout') AS "setting!""#)
+            .fetch_one(&mut *conn)
+            .await?;
+    crate::lifecycle::set_batch_statement_timeout(conn, budget).await?;
+    match changed_since_read(conn, read, classes).await {
+        Ok(changes) => {
+            sqlx::query!("SELECT set_config('statement_timeout', $1, true)", previous)
+                .fetch_one(&mut *conn)
+                .await?;
+            Ok(Some(changes))
+        }
+        Err(error)
+            if matches!(
+                crate::failure::admission_database_failure(&error),
+                Some(crate::failure::AdmissionDatabaseFailure::Cancelled(_))
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
