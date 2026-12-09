@@ -2,7 +2,7 @@ name: check
 # The landing queue (cargo xtask land --queue) dispatches this workflow on a
 # staging branch with the commit to test, and finds its run by this title.
 run-name: >-
-  ${{ github.event_name == 'workflow_dispatch' && startsWith(github.ref_name, 'land-queue-') && format('Staging {0}', inputs.rev)
+  ${{ github.event_name == 'workflow_dispatch' && (startsWith(github.ref_name, 'land-queue-') && format('Staging {0}', inputs.rev) || format('Full check of {0}', inputs.rev))
   || '' }}
 
 on:
@@ -27,29 +27,64 @@ concurrency:
 # Cargo decides freshness by file times, and a fresh checkout makes every
 # source newer than the saved build, so unchanged sources are dated before
 # that build and differing files are dated now. Cargo rebuilds their packages
-# and dependents while reusing the rest. This reuse does not select tests:
-# pull requests run affected tests; master and the landing queue's staging
-# commits run the complete workspace.
+# and dependents while reusing the rest.
+#
+# A pull request runs only the `check` job, reported as `quick`: formatting,
+# Clippy and the compile-time query checks. The full test suite runs on the
+# landing queue's staging commit, which holds the exact tree that merges,
+# and on master; a green staging run makes the queue post the commit status
+# `check` on each member's head, naming that tree. No pull request head
+# carries a `check` from its own run. A manual dispatch of a head (`gh
+# workflow run check.yml --ref BRANCH -f rev=HEAD`) runs both jobs on that
+# exact commit, titled `Full check of HEAD`; its first job is `check of the
+# head`, never `check`, since it did not test the tree that merges.
 #
 # The development shell carries PostgreSQL 18 with the patched TimescaleDB and
 # pgvector that the compile-time query checks and database tests need.
 jobs:
+  # A master push whose tree a staging run already passed only builds the
+  # tests, to keep the saved test build current, instead of running them
+  # again. The landing script at the common revision the lock pins answers.
+  verified:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+    outputs:
+      run: ${{ steps.find.outputs.run }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: find
+        name: Find the staging check of this exact tree
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          rev=$(sed -n 's|^source = "git+https://github.com/Sinity/polylogue-sinex-common?[^#]*#\([0-9a-f]\{40\}\)"$|\1|p' Cargo.lock | sort -u)
+          test "$(wc -w <<<"$rev")" = 1
+          if run=$(curl -fsSL "https://raw.githubusercontent.com/Sinity/polylogue-sinex-common/$rev/crates/devkit/src/land.sh" |
+            timeout 60s bash -s -- --staged) && [ -n "$run" ]; then
+            echo "run=$run" >> "$GITHUB_OUTPUT"
+            echo "The tests already passed on this tree: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run" | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "No matching staging check found. Running every test."
+          fi
+
   check:
+    name: >-
+      ${{ github.event_name == 'pull_request' && 'quick'
+      || github.event_name == 'workflow_dispatch' && !startsWith(github.ref_name, 'land-queue-') && 'check of the head'
+      || 'check' }}
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.rev || '' }}
-      # The base commit under the tested merge commit, as an annotation on
-      # this check run, where `cargo xtask land` reads it.
-      - name: Record the tested base
-        if: ${{ github.event_name == 'pull_request' }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          base=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA" --jq '.parents[0].sha')
-          echo "::notice title=tested base::$base"
       - name: Free disk space for the build
         run: |
           sudo rm -rf /usr/share/dotnet /opt/ghc
@@ -91,11 +126,11 @@ jobs:
             target
           key: check-${{ hashFiles('rust-toolchain.toml', 'flake.lock') }}-${{ github.sha }}
   test:
+    needs: verified
+    if: ${{ !cancelled() && github.event_name != 'pull_request' }}
     runs-on: ubuntu-latest
     timeout-minutes: 180
     steps:
-      # A pull request's checkout is its merge commit; the first parent is the
-      # base branch's tip.
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.rev || '' }}
@@ -123,7 +158,7 @@ jobs:
           git diff --no-renames --name-only -z "$built" HEAD | xargs -0 -r touch -h -c
           echo "restored build of $built; $(git diff --no-renames --name-only "$built" HEAD | wc -l) files differ"
       - name: cargo xtask test
-        run: nix develop --command cargo xtask test ${{ github.event_name == 'pull_request' && '--base=HEAD^1' || '' }}
+        run: nix develop --command cargo xtask test ${{ needs.verified.outputs.run && '--no-run' || '' }}
       # A failed test leaves a valid build, so it is saved too.
       - name: Save master's build
         if: ${{ !cancelled() && github.ref == 'refs/heads/master' }}
@@ -136,3 +171,26 @@ jobs:
             ~/.cargo/git
             target
           key: test-${{ hashFiles('rust-toolchain.toml', 'flake.lock') }}-${{ github.sha }}
+
+  mark:
+    needs: [check, test]
+    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && startsWith(github.ref_name, 'land-queue-') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      statuses: write
+    steps:
+      # The staging run marks its members' heads with `check`, with this
+      # run's token, using the landing script at the revision the lock pins.
+      - name: Mark the members' heads
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESULT: ${{ needs.check.result == 'success' && needs.test.result == 'success' && 'success' || 'failure' }}
+        run: |
+          rev=$(gh api "repos/$GITHUB_REPOSITORY/contents/Cargo.lock?ref=$GITHUB_SHA" -H 'Accept: application/vnd.github.raw' |
+            sed -n 's|^source = "git+https://github.com/Sinity/polylogue-sinex-common?[^#]*#\([0-9a-f]\{40\}\)"$|\1|p' | sort -u)
+          test "$(wc -w <<<"$rev")" = 1
+          state=success
+          [ "$RESULT" = success ] || state=failure
+          curl -fsSL "https://raw.githubusercontent.com/Sinity/polylogue-sinex-common/$rev/crates/devkit/src/land.sh" |
+            bash -s -- --mark "$state"
