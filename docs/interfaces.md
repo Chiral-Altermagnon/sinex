@@ -504,8 +504,10 @@ admission free to serve capture. The reply is committed in the transaction that 
 returns that receipt before creating another source material or run. A mixed read
 keeps its expanded question, declaration identities, clock and event cut. Mutable
 units keep an ordered population of subject identities in the same operation,
-without copying result text; their fields are read from current state. A missing
-accepted subject is reported explicitly. Continuations retain that question and
+without copying result text. Ordinary mutable unit fields read the current
+state. Source observations at an older position use retained evidence at the
+accepted cut, with current grants. A missing accepted subject is reported
+explicitly. Continuations retain that question and
 contain only reads. Each
 remaining domain command moves when its replacement owns the behavior.
 `sinex-commands` owns those runtime declarations; `sinex-protocol` carries the
@@ -648,6 +650,9 @@ samples from that same stream instance.
   Gaps, inputs and payload shapes are the query tables `gaps`, `inputs` and `shapes`
   ([tables](query.md#tables)), read and paged like any query, so there are no separate
   gap, continuity, drift or readiness commands.
+- An explicit historical `sources` query returns retained, visible readings and
+  coverage at its accepted cut. Current health and declarations are unknown at
+  that cut. For historical gaps use recorded `capture.gap` events.
 - Fields: `source`, `binding`, `shapes`, `version`, `event_types`, `purpose`,
   `exclusion`, `state`, `reason`, `last_error`, `last_run`, `expectation`, `silent_after`, `every`,
   `expires_after` and the remaining margin, `coverage`, `behind`, `rate`,
