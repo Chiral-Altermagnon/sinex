@@ -32,6 +32,7 @@ use sinex_store::replay::{self, Change, Diff, Stored};
 use sqlx::PgConnection;
 use std::collections::{BTreeSet, HashMap};
 use uuid::Uuid;
+pub(crate) mod activitywatch;
 pub(crate) mod prepared;
 
 pub(crate) fn build_identity() -> Result<Value> {
@@ -277,7 +278,7 @@ pub(crate) async fn run(
         ..Report::default()
     };
     for sequence in sequences(&stored) {
-        let last = match sequence.iter().rposition(|m| in_scope.contains(&m.id)) {
+        let mut last = match sequence.iter().rposition(|m| in_scope.contains(&m.id)) {
             Some(i) => i,
             None => continue,
         };
@@ -290,6 +291,11 @@ pub(crate) async fn run(
             return Err(Error::conflict(
                 "replay_build_changed: running build or declarations differ",
             ));
+        }
+        if activitywatch::prepare(read_conn, &sequence, &in_scope, &scope).await? {
+            // Later parts can establish removal of an earlier offered row.
+            // They are context only unless already in the accepted scope.
+            last = sequence.len() - 1;
         }
         let sequence: Vec<Stored> = sequence[..=last].iter().map(|m| (*m).clone()).collect();
         let parsers = match sources_of(read_conn, &sequence).await {
@@ -566,6 +572,7 @@ fn read_sequence_into(
     let mut failed_records = Vec::new();
     let mut read_materials = Vec::new();
     let mut carry = Value::Null;
+    let mut activitywatch_rows = activitywatch::Rows::default();
     for (position, (m, parser)) in sequence.iter().zip(parsers).enumerate() {
         let source = &parser.source;
         // A later part read again what the reader had not admitted of this one.
@@ -604,6 +611,12 @@ fn read_sequence_into(
         )?
         .body;
         let mut records = stored.records(&m.manifest, source.spec().framer)?;
+        let activitywatch = activitywatch::material(m);
+        let removals = if activitywatch {
+            activitywatch::removals(m, &*stored, admitted)?
+        } else {
+            Vec::new()
+        };
         if let Some(admitted) = admitted {
             records.retain(|&(_, end)| end as u64 <= admitted);
         }
@@ -651,6 +664,9 @@ fn read_sequence_into(
                             .into_iter()
                             .filter(|e| narrowing.includes(e))
                             .collect();
+                        if activitywatch && let Some(location) = location {
+                            activitywatch_rows.remember(location, &events);
+                        }
                         report.events_read += events.len();
                         (!events.is_empty()).then_some(RecordOutcome::Events { location, events })
                     }
@@ -677,6 +693,19 @@ fn read_sequence_into(
                 },
                 records,
                 archive: Vec::new(),
+            })?;
+        }
+        let locations = activitywatch_rows.remove(removals);
+        if !locations.is_empty() {
+            send(Batch {
+                run: RunId(operation.0),
+                kind: BatchKind::Replay {
+                    operation,
+                    source: None,
+                    host: None,
+                },
+                records: Vec::new(),
+                archive: vec![ArchiveRequest::RemovedAtSource { locations }],
             })?;
         }
         if scoped {

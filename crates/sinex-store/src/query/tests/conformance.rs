@@ -58,7 +58,11 @@ async fn admit_fixture(
                 &CommandExecuted {
                     native_id: row.id.clone(),
                     command: text(&v.text),
-                    cwd: "/fixture".into(),
+                    cwd: match row.value("cwd") {
+                        Scalar::Text(path) => path,
+                        Scalar::Unknown => "/fixture".into(),
+                        other => panic!("unexpected path fixture {other:?}"),
+                    },
                     session: text(&v.category),
                     hostname: "fixture".into(),
                     started_at,
@@ -152,6 +156,29 @@ async fn answer_matches(
         })
 }
 
+async fn check_cases<'a>(
+    conn: &mut PgConnection,
+    cases: impl IntoIterator<Item = &'a Case>,
+    catalog: &query_language::catalog::Catalog,
+    identities: &HashMap<String, String>,
+    sort_tie: Option<&str>,
+) {
+    for case in cases {
+        let mut text = query_language::format::format_query(&case.query, catalog).unwrap();
+        if let Some(field) = sort_tie {
+            text.push_str(", ");
+            text.push_str(field);
+        }
+        for size in [1, 2, 20] {
+            assert!(
+                answer_matches(conn, &text, &case.expected, identities, size).await,
+                "{} disagreed with the shared expected rows: {text}",
+                case.name
+            );
+        }
+    }
+}
+
 #[devkit::test]
 async fn shared_scalar_compiler_cases(db: devkit::pg::TestDatabase) {
     let v = vocabulary();
@@ -173,21 +200,15 @@ async fn shared_scalar_compiler_cases(db: devkit::pg::TestDatabase) {
         let mut rows = cases[0].fixture[&v.outer].clone();
         rows.reverse();
         let identities = admit_fixture(&mut conn, &rows, &v).await;
-        for case in cases {
-            let mut text = query_language::format::format_query(&case.query, &catalog).unwrap();
-            if !normal {
-                // Both numeric sort keys are null in the text fixture. The
-                // shared expectations use the fixture identity to break ties.
-                text.push_str(", command");
-            }
-            for size in [1, 2, 20] {
-                assert!(
-                    answer_matches(&mut conn, &text, &case.expected, &identities, size).await,
-                    "{} disagreed with the shared expected rows: {text}",
-                    case.name
-                );
-            }
-        }
+        // The legacy title fixture has no numeric sort key.
+        check_cases(
+            &mut conn,
+            cases,
+            &catalog,
+            &identities,
+            (!normal).then_some("command"),
+        )
+        .await;
         if normal {
             let case = &compiler_cases::cases(&v)[0];
             let text = query_language::format::format_query(&case.query, &catalog).unwrap();
@@ -196,6 +217,30 @@ async fn shared_scalar_compiler_cases(db: devkit::pg::TestDatabase) {
             assert!(!answer_matches(&mut conn, &text, &changed, &identities, 1).await);
         }
     }
+}
+
+#[devkit::test]
+async fn shared_text_prefix_compiler_cases(db: devkit::pg::TestDatabase) {
+    let cases = compiler_cases::prefix_cases(&vocabulary());
+    check_prefix_fixture(db, &cases).await;
+}
+
+#[devkit::test]
+async fn shared_path_prefix_compiler_cases(db: devkit::pg::TestDatabase) {
+    let cases = compiler_cases::path_prefix_cases(&vocabulary(), "cwd");
+    check_prefix_fixture(db, &cases).await;
+}
+
+async fn check_prefix_fixture(db: devkit::pg::TestDatabase, cases: &[Case]) {
+    let v = vocabulary();
+    let mut rows = cases[0].fixture[&v.outer].clone();
+    rows.reverse();
+    let mut conn = crate::AdmissionContext::connect(&db.url(None))
+        .await
+        .unwrap();
+    let identities = admit_fixture(&mut conn, &rows, &v).await;
+    let catalog = sinex_query::syntax::catalog(&ctx());
+    check_cases(&mut conn, cases, &catalog, &identities, None).await;
 }
 
 #[devkit::test]

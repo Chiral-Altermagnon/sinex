@@ -368,16 +368,15 @@ pub(crate) async fn recall_summary(
     let source = compiled.output_column("source")?;
     let when = compiled.output_column("when")?;
     let id = compiled.output_column("id")?;
-    // The account carries only each source's latest ID through the
-    // aggregate. The boolean makes a known event time sort ahead of an
-    // unknown one in the latest-row order.
+    // The record maximum uses the same (known time, time, ID) order as
+    // latest-row selection, and only converts the winning record to JSON.
     let mut account = super::SqlFragment::text(format!(
         "SELECT jsonb_build_object(
            'summary', jsonb_build_object('source', q.source, 'events', q.events, 'first', q.first, 'last', q.last),
            'latest', q.latest
          ) FROM (
            SELECT q.{source} AS source, count(*) AS events, min(q.{when}) AS first,
-                  max(q.{when}) AS last, last(q.{id}, ROW(q.{when} IS NOT NULL, q.{when}, q.{id})) AS latest
+                  max(q.{when}) AS last, (to_jsonb(max(ROW(q.{when} IS NOT NULL, q.{when}, q.{id}))) ->> 'f3') AS latest
            FROM ("
     ));
     account
@@ -396,23 +395,56 @@ pub(crate) async fn recall_summary(
             )
         })
         .unzip();
-    // The latest rows come from the same selection, narrowed to their IDs,
-    // so the selection's visibility and output rules apply to them.
-    let mut latest = super::SqlFragment::text(format!(
-        "SELECT jsonb_build_object('id', q.{id}, 'row', {}) FROM (",
-        compiled.json_object()
-    ));
-    latest
-        .append(compiled.answer)
-        .push(format!(") q WHERE q.{id} = ANY("))
-        .param(super::compile::text_array(
-            &latest_ids
-                .iter()
-                .flatten()
-                .map(Uuid::to_string)
-                .collect::<Vec<_>>(),
-        ))
-        .push("::text[]::uuid[])");
+    let ids = super::compile::text_array(
+        &latest_ids
+            .iter()
+            .flatten()
+            .map(Uuid::to_string)
+            .collect::<Vec<_>>(),
+    );
+    let mut latest;
+    if !selector.ranked
+        && selector
+            .stages
+            .iter()
+            .all(|stage| matches!(stage, Stage::AsOf(_)))
+    {
+        // The chosen IDs already passed every selection predicate. Use the
+        // normal event projection at this cut to render just those readings.
+        let lookup = sinex_query::Plan {
+            filter: None,
+            ..selector
+        };
+        let events =
+            super::compile::calendar::compile_native(conn, ctx, seq, &lookup, false).await?;
+        let id = events.output_column("id")?;
+        let row = events.json_object();
+        latest = super::SqlFragment::text(format!(
+            "SELECT jsonb_build_object('id', q.{id}, 'row', {row})
+             FROM unnest("
+        ));
+        latest
+            .param(ids)
+            .push(
+                "::text[]::uuid[]) AS wanted(id)
+             CROSS JOIN LATERAL (SELECT candidate.* FROM (",
+            )
+            .append(events.answer)
+            .push(format!(
+                ") candidate WHERE candidate.{id} = wanted.id LIMIT 1) q"
+            ));
+    } else {
+        // Staged or ranked selections may provide additional output values.
+        let row = compiled.json_object();
+        latest = super::SqlFragment::text(format!(
+            "SELECT jsonb_build_object('id', q.{id}, 'row', {row}) FROM ("
+        ));
+        latest
+            .append(compiled.answer)
+            .push(format!(") q WHERE q.{id} = ANY("))
+            .param(ids)
+            .push("::text[]::uuid[])");
+    }
     let (sql, values) = latest.render();
     let mut latest_rows: std::collections::HashMap<Uuid, Json> =
         super::sql::bind_scalar(sqlx::query_scalar::<_, Json>(&sql), values)
@@ -435,23 +467,54 @@ pub(crate) async fn recall_summary(
         .iter()
         .map(|kind| (*kind).into())
         .collect();
-    let known = sqlx::query_scalar!(
-        r#"SELECT c.source AS "name!" FROM core.source_counts c
-           WHERE EXISTS (SELECT 1 FROM core.visible_events e WHERE e.source=c.source
-             AND NOT e.event_type = ANY($1))
+    let present: Vec<String> = by_source
+        .iter()
+        .filter_map(|r| r["source"].as_str())
+        .map(str::to_owned)
+        .collect();
+    let at_head = super::current_seq(conn).await? == seq;
+    // Counter bounds let point probes find a witness without visiting the
+    // chunks between them. A source with no live readings now can only
+    // have a surviving witness if it was archived after the cut.
+    let no_data = sqlx::query_scalar!(
+        r#"WITH readings AS NOT MATERIALIZED (
+             SELECT e.id, e.source, e.ts_orig FROM core.visible_events e
+             WHERE e.commit_seq <= $1
+               AND NOT e.event_type = ANY($2)
+               AND CASE WHEN $3 THEN NOT coalesce(
+                 (SELECT true FROM audit.archived a WHERE a.event_id = e.id), false)
+               ELSE NOT audit.is_archived_at(e.id, $1) END
+           ),
+           missing AS MATERIALIZED (
+             SELECT source, events, first_event, last_event FROM core.source_counts
+             WHERE NOT source = ANY($4)
+           )
+           SELECT c.source AS "name!" FROM missing c
+           WHERE c.events > 0
+             AND coalesce(
+               (SELECT true FROM readings r WHERE r.source = c.source AND r.ts_orig = c.last_event LIMIT 1),
+               (SELECT true FROM readings r WHERE r.source = c.source AND r.ts_orig = c.first_event AND c.first_event < c.last_event LIMIT 1),
+               (SELECT true FROM readings r WHERE r.source = c.source AND r.ts_orig BETWEEN c.first_event AND c.last_event LIMIT 1),
+               (SELECT true FROM readings r WHERE r.source = c.source AND r.ts_orig IS NULL LIMIT 1),
+               false)
+           UNION ALL
+           SELECT DISTINCT e.source FROM (
+             SELECT DISTINCT a.event_id FROM audit.archive_changes a
+             WHERE NOT $3 AND a.commit_seq > $1 AND a.archived
+               AND EXISTS (SELECT 1 FROM missing c WHERE c.events = 0)
+           ) moved
+           JOIN LATERAL (
+             SELECT r.source FROM readings r WHERE r.id = moved.event_id LIMIT 1
+           ) e ON true
+           JOIN missing c ON c.source = e.source AND c.events = 0
            ORDER BY 1"#,
+        seq,
         &bookkeeping_types,
+        at_head,
+        &present,
     )
     .fetch_all(&mut *conn)
     .await?;
-    let present: std::collections::HashSet<&str> = by_source
-        .iter()
-        .filter_map(|r| r["source"].as_str())
-        .collect();
-    let no_data: Vec<&String> = known
-        .iter()
-        .filter(|s| !present.contains(s.as_str()))
-        .collect();
     Ok(json!({
         "from": from.to_string(),
         "to": to.to_string(),
