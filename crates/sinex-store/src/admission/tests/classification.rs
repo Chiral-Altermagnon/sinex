@@ -9,6 +9,7 @@ type Row = (i64, String, Option<Uuid>);
 async fn rows(conn: &mut PgConnection, sql: &str) -> Vec<Row> {
     sqlx::query_as(sql)
         .bind(Vec::<Uuid>::new())
+        .bind(false)
         .persistent(false)
         .fetch_all(conn)
         .await
@@ -129,7 +130,7 @@ async fn classification_probes_preserve_rank_removal_and_location_semantics(
         ["superseded", "superseded", "newer", "superseded", "newer"]
     );
     let mut outcome = Outcome::default();
-    let classified = classify::stage_and_classify(&mut conn, &events, &[], &mut outcome)
+    let classified = classify::stage_and_classify(&mut conn, &events, &[], false, &mut outcome)
         .await
         .unwrap();
     assert_eq!(classified.admit, [2, 4]);
@@ -178,7 +179,7 @@ async fn classification_matches_offered_rows_among_many_live_keys(db: devkit::pg
     )
     .await
     .unwrap();
-    let actual = sqlx::query_file!("src/admission/classification.sql", &[] as &[Uuid])
+    let actual = sqlx::query_file!("src/admission/classification.sql", &[] as &[Uuid], false)
         .fetch_all(&mut *conn)
         .await
         .unwrap();
