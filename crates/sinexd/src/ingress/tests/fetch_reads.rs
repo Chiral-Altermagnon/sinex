@@ -256,15 +256,42 @@ async fn oversized_event_and_material_metadata_use_the_shared_framed_reply(
     assert_eq!(bytes, b"stored source\n");
 }
 #[devkit::test]
-async fn accessible_empty_material_acknowledges_a_real_extent(db: devkit::pg::TestDatabase) {
-    let h = Harness::start(db).await;
-    let (_material, frame) = h.material_frame("empty-material", b"");
+async fn empty_material_keeps_its_receipt_without_granting_raw_access(
+    db: devkit::pg::TestDatabase,
+) {
+    let h = Harness::start_with_material_reader(db).await;
+    let (id, frame) = h.material_frame("empty-material", b"");
     let ack = h.send("kitty", &frame).await;
     assert_eq!(ack.refusal(), None);
-    assert_eq!(extents(&ack).len(), 1);
-    let extent = hashed_blobs::Extent::decode(&extents(&ack)[0]).unwrap();
+    assert_eq!(material(&ack), Some(id));
+    let reply = h
+        .requests
+        .fetch_material("replica", &FetchMaterial::new(id))
+        .await;
+    assert!(matches!(
+        reply,
+        FetchMaterialReply::Refused(FetchRefusal {
+            kind: FetchRefusalKind::Denied,
+            ..
+        }),
+    ));
+    let mut conn = PgConnection::connect(&h.url).await.unwrap();
+    let stored = sinex_store::material_bytes::reference(&mut conn, id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.length, 0);
+    let descriptors = sinex_store::producer_reads::descriptors(&mut conn, &stored.blob)
+        .await
+        .unwrap()
+        .unwrap();
+    let [descriptor] = descriptors.as_slice() else {
+        panic!("empty material must have one committed extent");
+    };
+    let extent = hashed_blobs::Extent::decode(descriptor).unwrap();
     assert_eq!(extent.decoded_len, 0);
     assert!(extent.len > 0);
+    assert_eq!(h.recorded("kitty", &[frame.frame()]).await, vec![ack]);
 }
 
 #[devkit::test]

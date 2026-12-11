@@ -152,6 +152,62 @@ async fn a_material_archive_refuses_an_events_frame_arriving_after_it(
 }
 
 #[devkit::test]
+async fn producer_reading_needs_family_and_source_on_the_same_positive_receipt(
+    db: devkit::pg::TestDatabase,
+) {
+    let d = declaration("example.reading");
+    let h = Harness::start_with_source(db, "example", vec![d.clone()]).await;
+    assert_eq!(
+        h.send(
+            "example",
+            &Ingress::RegisterKinds {
+                frame: "paired-origin-declarations".into(),
+                declarations: vec![d.clone()],
+            }
+        )
+        .await
+        .refusal(),
+        None,
+    );
+    let (id, frame) = h.material_for("example", "paired-origin", b"one\n");
+    assert_eq!(material(&h.send("example", &frame).await), Some(id));
+
+    // A retained, differently scoped positive row cannot join its source to
+    // another receipt's family. The authoritative receipt may have either pair.
+    let mut conn = PgConnection::connect(&h.url).await.unwrap();
+    sqlx::query("UPDATE core.ingress_frames SET source_name='other' WHERE material_id=$1")
+        .bind(id.0)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    sqlx::query(
+        r#"INSERT INTO core.ingress_frames(producer,frame,material_id,outcome,family,source_name,source_version)
+           VALUES ('other','retained-positive',$1,'{"result":"admitted"}','other','example',1)"#,
+    ).bind(id.0).execute(&mut conn).await.unwrap();
+    let readings = |frame: &str| Ingress::Events {
+        source: Some(test_source("example")),
+        frame: frame.into(),
+        events: vec![event(&d, id, "exact receipt", 10)],
+        failures: vec![],
+    };
+    let separated = h.send("example", &readings("cross-pair")).await;
+    assert!(
+        separated
+            .refusal()
+            .unwrap()
+            .1
+            .contains("material and event sources differ"),
+        "{separated:?}",
+    );
+
+    sqlx::query("UPDATE core.ingress_frames SET source_name='example' WHERE material_id=$1 AND producer='example'")
+        .bind(id.0).execute(&mut conn).await.unwrap();
+    let paired = h.send("example", &readings("same-pair")).await;
+    assert_eq!(paired.refusal(), None, "{paired:?}");
+    assert_eq!(paired.admitted().len(), 1);
+}
+
+#[devkit::test]
 async fn producer_replay_qualifies_only_selected_parts_after_the_page_boundary(
     db: devkit::pg::TestDatabase,
 ) {
@@ -177,7 +233,7 @@ async fn producer_replay_qualifies_only_selected_parts_after_the_page_boundary(
         roots.push((id, text, frame, ack));
     }
     roots.sort_by_key(|entry| entry.0);
-    let (erased, _, erased_frame, _) = &roots[65];
+    let (erased, _, erased_frame, erased_ack) = &roots[65];
     let (root, _, _, _) = &roots[64];
     let (child, mut child_frame) = h.material_for("example", "tail", b"tail\n");
     let Ingress::Material { material: part, .. } = &mut child_frame else {
@@ -217,6 +273,11 @@ async fn producer_replay_qualifies_only_selected_parts_after_the_page_boundary(
     .await
     .unwrap();
     assert_eq!((status.as_str(), absent), ("tombstoned", true));
+    assert_eq!(
+        h.recorded("example", &[erased_frame.frame()]).await,
+        vec![erased_ack.clone()],
+        "a receipt stays identical after its bytes are erased",
+    );
     let registered: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT FROM core.ingress_frames WHERE producer='example' AND frame=$1 AND material_id=$2 AND refusal IS NULL)",
     )
@@ -237,19 +298,17 @@ async fn producer_replay_qualifies_only_selected_parts_after_the_page_boundary(
     let explicit = scope(&h, child).await;
     assert_eq!(explicit.root, *root);
     assert_eq!(explicit.rows, 1);
-    let (_, root_text, _, root_ack) = &roots[64];
+    let (_, root_text, _, _) = &roots[64];
     let mut expected_parts = vec![
         sinex_protocol::ReplayMaterial {
             id: *root,
             blob: format!("blake3:{}", blake3::hash(root_text.as_bytes()).to_hex()),
             length: root_text.len() as u64,
-            extents: extents(root_ack).to_vec(),
         },
         sinex_protocol::ReplayMaterial {
             id: child,
             blob: child_blob,
             length: 5,
-            extents: extents(&child_ack).to_vec(),
         },
     ];
     expected_parts.sort_by_key(|part| part.id);
@@ -330,6 +389,50 @@ async fn producer_replay_qualifies_only_selected_parts_after_the_page_boundary(
         ack.refusal().unwrap().1,
         "replacement must name the complete registered part sequence and its digests"
     );
+    // Exercise the same accepted plan when its bytes move to another extent.
+    let old_descriptor: Vec<u8> =
+        sqlx::query_scalar("SELECT descriptor FROM core.blob_extents WHERE hash=$1")
+            .bind(&replacement.materials[1].blob)
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+    let mut extent = hashed_blobs::Extent::decode(&old_descriptor).unwrap();
+    let segment = std::fs::read(h.store_dir.join(&extent.segment)).unwrap();
+    let encoded = &segment[extent.offset as usize..extent.end() as usize];
+    extent.segment = "segments/relocated.hb".into();
+    extent.offset = 0;
+    std::fs::write(h.store_dir.join(&extent.segment), encoded).unwrap();
+    assert_eq!(
+        hashed_blobs::Reader::new(&h.store_dir)
+            .read(&[extent.clone()], None)
+            .unwrap(),
+        b"tail\n",
+    );
+    sqlx::query("INSERT INTO core.blob_segments(segment, committed_end) VALUES ($1, $2)")
+        .bind(&extent.segment)
+        .bind(extent.len as i64)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE core.blob_extents SET descriptor=$2, deleting=true WHERE hash=$1")
+        .bind(&replacement.materials[1].blob)
+        .bind(extent.encode())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    assert!(
+        replay_scope_reply(&h, query(vec![child], None))
+            .await
+            .unwrap_err()
+            .contains("has no committed extent")
+    );
+    sqlx::query("UPDATE core.blob_extents SET deleting=false WHERE hash=$1")
+        .bind(&replacement.materials[1].blob)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(scope(&h, child).await.materials, replacement.materials);
+
     let frame = Ingress::ReplaySequence {
         frame: "full-replacement".into(),
         sequence: Box::new(replacement),
@@ -880,10 +983,13 @@ async fn every_polylogue_repeat_kind_is_replaced_atomically_and_an_archived_reco
             parser_build: "synthetic-producer".into(),
             parser_version: "2".into(),
             expected_live_hash: selected.expected_live_hash.clone(),
-            batches: vec![ReplayBatch {
-                events: events(&replacement, order),
-                failures: vec![],
-            }],
+            batches: events(&replacement, order)
+                .chunks(2)
+                .map(|events| ReplayBatch {
+                    events: events.to_vec(),
+                    failures: vec![],
+                })
+                .collect(),
         };
         let frame = Ingress::ReplaySequence {
             frame: format!("all-six-replacement-{round}"),
@@ -893,6 +999,25 @@ async fn every_polylogue_repeat_kind_is_replaced_atomically_and_an_archived_reco
         assert_eq!(ack.refusal(), None, "{ack:?}");
         assert_eq!(ack.admitted().len(), 6);
         assert_eq!(ack, h.send("polylogue", &frame).await);
+        let ids: Vec<_> = ack.admitted().iter().map(|event| event.0).collect();
+        let origins: Vec<(i64, String, String)> = sqlx::query_as(
+            "SELECT e.producer_frame, f.producer, f.frame
+             FROM core.events e JOIN core.ingress_frames f ON f.number=e.producer_frame
+             WHERE e.id=ANY($1)",
+        )
+        .bind(&ids)
+        .fetch_all(&mut conn)
+        .await
+        .unwrap();
+        assert_eq!(
+            origins,
+            vec![(ack.number, "polylogue".into(), ack.frame.clone()); 6]
+        );
+        assert_eq!(
+            h.count("SELECT count(*) FROM core.ingress_frames WHERE frame=''")
+                .await,
+            0
+        );
         assert_eq!(h.count(&format!("SELECT count(*) FROM core.events e WHERE e.source='polylogue' AND payload->>'text'='{replacement}' AND NOT EXISTS(SELECT 1 FROM audit.archived a WHERE a.event_id=e.id)")).await,6);
     }
 }

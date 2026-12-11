@@ -35,7 +35,6 @@ use sinex_query::{AsOf, Context, Expr, FieldRef, Operand, Plan, Source, Stage, T
 use sql::SqlFragment;
 use sqlx::{Connection, PgConnection};
 
-pub use cursor::context_for_page;
 use follow::FollowRange;
 pub use follow::{follow_position, read_follow};
 pub use walk::{read_events, resolve, resolve_events, show};
@@ -184,14 +183,25 @@ pub async fn run(
     ctx: &Context,
     page: &Page,
 ) -> Result<QueryPage> {
-    run_inner(conn, text, None, ctx, page, false, None, operation, None)
-        .await
-        .map(|selected| selected.answer)
+    run_inner(
+        conn,
+        ReadInput::Text(text),
+        None,
+        ctx,
+        page,
+        false,
+        None,
+        operation,
+        None,
+    )
+    .await
+    .map(|selected| selected.answer)
 }
 
 /// Read at an already accepted position without rewriting a query's text or
 /// adding a relation stage to provenance walks. Continuations keep that position.
-pub async fn read_at(
+#[cfg(test)]
+async fn read_at(
     conn: &mut PgConnection,
     text: &str,
     ctx: &Context,
@@ -200,7 +210,30 @@ pub async fn read_at(
 ) -> Result<QueryPage> {
     run_inner(
         conn,
-        text,
+        ReadInput::Text(text),
+        None,
+        ctx,
+        page,
+        false,
+        Some(position),
+        None,
+        None,
+    )
+    .await
+    .map(|selected| selected.answer)
+}
+
+/// Trace an accepted reading at its cut without reinterpreting a displayed citation.
+pub async fn trace_at(
+    conn: &mut PgConnection,
+    event: uuid::Uuid,
+    ctx: &Context,
+    page: &Page,
+    position: i64,
+) -> Result<QueryPage> {
+    run_inner(
+        conn,
+        ReadInput::Trace(event),
         None,
         ctx,
         page,
@@ -240,7 +273,18 @@ pub async fn read_page(
     ctx: &Context,
     page: &Page,
 ) -> Result<QueryRead> {
-    let selected = run_inner(conn, text, None, ctx, page, false, None, None, None).await?;
+    let selected = run_inner(
+        conn,
+        ReadInput::Text(text),
+        None,
+        ctx,
+        page,
+        false,
+        None,
+        None,
+        None,
+    )
+    .await?;
     Ok(QueryRead {
         answer: selected.answer,
         event_ids: selected.event_ids,
@@ -258,10 +302,16 @@ pub async fn run_operation(
     run(conn, text, Some(operation), ctx, page).await
 }
 
+#[derive(Clone, Copy)]
+enum ReadInput<'a> {
+    Text(&'a str),
+    Trace(uuid::Uuid),
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_inner(
     conn: &mut PgConnection,
-    text: &str,
+    question: ReadInput<'_>,
     follow: Option<FollowRange>,
     ctx: &Context,
     page: &Page,
@@ -273,12 +323,6 @@ async fn run_inner(
     initialize_calendar(conn).await?;
     let mut tx = conn.begin().await?;
     read_one_snapshot(&mut tx).await?;
-    sqlx::query(&format!(
-        "SET LOCAL TimeZone = '{}'",
-        ctx.zone_name().replace('\'', "''")
-    ))
-    .execute(&mut *tx)
-    .await?;
     let size = page.size.unwrap_or(DEFAULT_PAGE).max(1);
     if size > i64::MAX as u64 {
         return Err(Error::Invalid("page size is out of range".into()));
@@ -291,7 +335,27 @@ async fn run_inner(
         ));
     }
     let grants = current_grants(&mut tx).await?;
-    let (input, question_form) = continuation::query_input(text, &ctx)?;
+    let (input, question_form, text) = match question {
+        ReadInput::Text(text) => {
+            let (input, identity) = continuation::query_input(text, &ctx)?;
+            (Some(input), identity, std::borrow::Cow::Borrowed(text))
+        }
+        ReadInput::Trace(event) => {
+            use sinex_model::query_definition::{Direction, Operation, Template};
+            let reference = format!("sinex:ev/{event}");
+            let text = format!("trace {reference}");
+            // Use the same identity as the public spelling so issued continuations still bind.
+            let identity = sinex_query::template::identity(&Template {
+                relation: sinex_query::syntax::parse("events", &ctx)?,
+                operation: Some(Operation::Walk {
+                    direction: Direction::Trace,
+                    reference,
+                }),
+            })?;
+            (None, identity, std::borrow::Cow::Owned(text))
+        }
+    };
+    let text = text.as_ref();
     let query_id = continuation::identity("query", &question_form, &grants)?;
     let seal = continuation::seal_key(&mut tx).await?;
     let pinned = if let Some(raw) = page.cursor.as_deref() {
@@ -307,6 +371,13 @@ async fn run_inner(
     if let Some(pinned) = &pinned {
         ctx.now = pinned.ctx.now;
     }
+    ctx.clock()?;
+    sqlx::query(&format!(
+        "SET LOCAL TimeZone = '{}'",
+        ctx.zone_name().replace('\'', "''")
+    ))
+    .execute(&mut *tx)
+    .await?;
     let declarations = match &pinned {
         Some(cursor) => {
             let refs: Vec<_> = cursor.declarations.iter().map(|d| d.0.clone()).collect();
@@ -330,11 +401,11 @@ async fn run_inner(
         ctx.catalog = Some(sinex_query::QueryCatalog::new(declarations.into_values()));
     }
     let mut programmatic = None;
-    if let Some(operation) = operation
+    if let (Some(operation), Some(input)) = (operation, input.as_ref())
         && position.is_none()
     {
         let explicit = sinex_query::template::identity(operation)?;
-        if explicit != sinex_query::template::identity(&input)? {
+        if explicit != sinex_query::template::identity(input)? {
             programmatic = Some(explicit.to_string());
         }
     }
@@ -351,9 +422,22 @@ async fn run_inner(
         saved_context = Some(definitions);
         Some(&expanded)
     } else {
-        Some(&input)
+        input.as_ref()
     };
-    let mut bound = sinex_query::template::bind(execution.expect("execution template"), &ctx)
+    let mut bound = match question {
+        ReadInput::Trace(event) => Plan {
+            source: Source::Walk {
+                walk: sinex_query::Walk::Trace,
+                reference: sinex_query::Reference::Event(event),
+            },
+            filter: None,
+            stages: Vec::new(),
+            ranked: false,
+        },
+        ReadInput::Text(_) => sinex_query::template::bind(
+            execution.expect("text query has an execution template"),
+            &ctx,
+        )
         .map_err(|mut error| {
             // Expanded definition spans belong to stored text, not the invocation.
             if saved_context
@@ -363,7 +447,8 @@ async fn run_inner(
                 error.at = None;
             }
             error
-        })?;
+        })?,
+    };
     if let Some(range) = follow {
         range.apply(&mut bound)?;
     }

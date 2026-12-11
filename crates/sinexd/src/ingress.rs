@@ -277,7 +277,6 @@ impl Ingest {
                 run,
                 kind: BatchKind::Ingress(Box::new(IngressFrame {
                     content_hash: Some(content_hash.clone()),
-                    ack_number: None,
                     built_in_source: built_in_source(details).cloned(),
                     source_fingerprint: built_in_source(details).and_then(|source| {
                         self.grants
@@ -975,27 +974,19 @@ impl Ingest {
                 )));
             }
         }
-        if !cited.is_empty() {
-            let families = sinex_store::producer_reads::material_families(&mut self.conn, &cited)
-                .await
-                .map_err(|error| Check::Unavailable(error.to_string()))?;
-            if cited.iter().any(|id| {
-                !families.iter().any(|(material, material_family)| {
-                    *material == Some(*id) && material_family.as_deref() == Some(family.as_str())
-                })
-            }) {
-                return Err(Check::Refused("the family that wrote the material is unknown or another family; explicit mapping is required for historical material".into()));
-            }
-        }
         if let Some(source) = source {
-            let known = sinex_store::producer_reads::material_sources(&mut self.conn, &cited)
+            let receipts = sinex_store::producer_reads::material_receipts(&mut self.conn, &cited)
                 .await
                 .map_err(|error| Check::Unavailable(error.to_string()))?;
             for material in &cited {
-                if !known.iter().any(|(id, name, version)| {
-                    id == material
-                        && name.as_deref() == Some(source.name.as_str())
-                        && (replay || *version == Some(i64::from(source.version)))
+                if !receipts.iter().any(|receipt| {
+                    receipt.material == *material
+                        && receipt.family.as_deref() == Some(family.as_str())
+                }) {
+                    return Err(Check::Refused("the family that wrote the material is unknown or another family; explicit mapping is required for historical material".into()));
+                }
+                if !receipts.iter().any(|receipt| {
+                    receipt.material == *material && receipt.matches_source(&family, source, replay)
                 }) {
                     return Err(Check::Configuration("material and event sources differ or the historical material source is unknown".into()));
                 }
@@ -1255,7 +1246,6 @@ fn refusal(run: RunId, producer: &str, frame: &str, kind: FrameRefusal, reason: 
         run,
         kind: BatchKind::Ingress(Box::new(IngressFrame {
             content_hash: None,
-            ack_number: None,
             built_in_source: None,
             source_fingerprint: None,
             host: None,
@@ -1283,7 +1273,6 @@ fn acknowledgment(s: StoredFrame) -> Result<Acknowledgment> {
     let result = match outcome.result {
         StoredResult::Admitted { counts, .. } => FrameResult::Admitted {
             material: s.material_id.map(sinex_model::MaterialId),
-            material_extents: s.material_extents.unwrap_or_default(),
             admitted,
             counts,
             commit_seq: s.commit_seq,
@@ -1477,29 +1466,18 @@ impl Requests {
             i64::from(request.limit),
         )
         .await?;
-        let ids = rows.iter().map(|row| row.material_id).collect::<Vec<_>>();
-        let sources = sinex_store::producer_reads::material_sources(&mut conn, &ids).await?;
         rows.into_iter()
             .map(|row| {
-                let (_, name, version) = sources
-                    .iter()
-                    .find(|(id, _, _)| *id == row.material_id)
-                    .ok_or_else(|| {
-                    Error::internal(
-                        "material source is unknown; explicit historical mapping required",
-                    )
-                })?;
                 let source = sinex_model::SourceRef {
-                    name: name
-                        .clone()
+                    name: row
+                        .source_name
                         .ok_or_else(|| Error::internal("material source is unknown"))?,
                     version: u32::try_from(
-                        version
+                        row.source_version
                             .ok_or_else(|| Error::internal("material source version is unknown"))?,
                     )?,
                 };
                 Ok(ProducerMaterial {
-                    extents: row.extents,
                     number: row.number,
                     frame: row.frame,
                     material: MaterialFrame {
