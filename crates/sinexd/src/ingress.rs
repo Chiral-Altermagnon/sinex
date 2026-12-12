@@ -1326,6 +1326,7 @@ enum ResponseBody {
     Welcome(ProducerWelcome),
     Consumer(sinex_protocol::ConfirmedConsumerReply),
     Events(sinex_protocol::FetchEventsReply),
+    Execution(sinex_protocol::nats::ExecutionLookupReply),
     Material(sinex_protocol::FetchMaterialReply),
     Recorded(sinex_protocol::RecordedPage),
     Materials(sinex_protocol::MaterialsPage),
@@ -1506,6 +1507,9 @@ impl Requests {
     /// answered, with the producer as the actor. Tombstoning is reserved to
     /// the operator, as on the API.
     async fn lifecycle(&self, producer: &str, request: Lifecycle) -> sinex_protocol::Reply {
+        if let Err(error) = write_access::write(&self.read_grants, producer) {
+            return sinex_protocol::Reply::failed(error);
+        }
         if request.act == sinex_model::lifecycle::Act::Tombstone && !request.compare {
             return sinex_protocol::Reply::failed(Error::refused(
                 "tombstoning is reserved to the operator; a producer may compare it",
@@ -1578,8 +1582,14 @@ impl Requests {
                 ),
             }
         } else if subject == self.subjects.fetch_events(&producer) {
-            match serde_json::from_slice::<sinex_protocol::FetchEvents>(payload) {
-                Ok(request) => ResponseBody::Events(self.fetch_events(&producer, &request).await),
+            use sinex_protocol::nats::EventRead;
+            match serde_json::from_slice::<EventRead>(payload) {
+                Ok(EventRead::ById(request)) => {
+                    ResponseBody::Events(self.fetch_events(&producer, &request).await)
+                }
+                Ok(EventRead::Execution(request)) => {
+                    ResponseBody::Execution(self.fetch_execution(&producer, request).await)
+                }
                 Err(error) => ResponseBody::Events(sinex_protocol::FetchEventsReply::Refused(
                     sinex_protocol::FetchRefusal {
                         kind: sinex_protocol::FetchRefusalKind::Invalid,

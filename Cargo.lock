@@ -4383,6 +4383,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sinex-protocol",
+ "uuid",
 ]
 
 [[package]]
@@ -4489,6 +4490,7 @@ dependencies = [
  "serde_json",
  "signals",
  "sinex-model",
+ "uuid",
 ]
 
 [[package]]
@@ -4694,9 +4696,11 @@ dependencies = [
 name = "sinexctl"
 version = "0.1.0"
 dependencies = [
+ "async-nats",
  "clap",
  "command-surface",
  "devkit",
+ "futures",
  "http-body-util",
  "hyper",
  "hyper-util",
@@ -4708,6 +4712,7 @@ dependencies = [
  "sinex-model",
  "sinex-process",
  "sinex-protocol",
+ "sinex-transport",
  "tempfile",
  "tokio",
  "uuid",

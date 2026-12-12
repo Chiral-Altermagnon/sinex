@@ -15,7 +15,10 @@ mod recall;
 mod saved;
 mod selected;
 pub mod signals;
-pub use products::{current_grants, event_payload, key_dirty, live_payload};
+pub use products::{
+    current_grants, event_payload, guarded_payload_matches, key_dirty, live_payload,
+    source_excluded,
+};
 pub use saved::{saved_definitions, saved_records};
 pub use selected::{RecallRead, read_recall};
 mod source_views;
@@ -37,7 +40,7 @@ use sqlx::{Connection, PgConnection};
 
 use follow::FollowRange;
 pub use follow::{follow_position, read_follow};
-pub use walk::{read_events, resolve, resolve_events, show};
+pub use walk::{read_events, read_live_event, resolve, resolve_events, show};
 
 /// Which page of an answer to return.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

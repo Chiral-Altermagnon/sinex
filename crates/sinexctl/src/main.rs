@@ -10,6 +10,7 @@
 //! Selection lines retain the shared typed answer envelope. Both use stdout.
 mod client;
 mod execution;
+mod execution_feed;
 mod line;
 mod mcp;
 mod output;
@@ -94,7 +95,8 @@ fn cli() -> Command {
             );
     app = app
         .subcommand(status_command())
-        .subcommand(execution::command());
+        .subcommand(execution::command())
+        .subcommand(execution_feed::command());
     for c in COMMANDS {
         app = app.subcommand(sinex_protocol::cli::subcommand(c));
     }
@@ -517,12 +519,29 @@ async fn main() -> ExitCode {
         }
         _ => {}
     }
-    let client = match client(&matches) {
-        Ok(c) => c,
-        Err(failure) => return fail(&failure, json),
-    };
+    if name == "execution-feed" {
+        return match execution_feed::run(&sub).await {
+            Ok(reply) => {
+                print_json(&reply);
+                ExitCode::SUCCESS
+            }
+            Err(error) => fail(&error, true),
+        };
+    }
     if name == "execution" {
-        return match execution::read(&client, &sub).await {
+        let request = match execution::request(&sub) {
+            Ok(request) => request,
+            Err(error) => return fail(&error, true),
+        };
+        let result = if sub.get_one::<String>("nats").is_some() {
+            execution_feed::lookup(&sub, request).await
+        } else {
+            match client(&matches) {
+                Ok(client) => execution::read(&client, request).await,
+                Err(error) => return fail(&error, true),
+            }
+        };
+        return match result {
             Ok(value) => {
                 print_json(&value);
                 ExitCode::SUCCESS
@@ -530,6 +549,10 @@ async fn main() -> ExitCode {
             Err(failure) => fail(&failure, true),
         };
     }
+    let client = match client(&matches) {
+        Ok(c) => c,
+        Err(failure) => return fail(&failure, json),
+    };
     if name == "mcp" {
         return match mcp::serve(client).await {
             Ok(()) => ExitCode::SUCCESS,

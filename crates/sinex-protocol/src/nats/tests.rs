@@ -23,22 +23,22 @@ fn subjects_and_streams_follow_the_root() {
 #[devkit::test]
 fn producer_permissions_name_only_its_own_subjects() {
     let s = Subjects::sinex();
-    let (publish, subscribe) = s.producer_permissions("phone", None);
+    let (publish, subscribe) = s.producer_permissions("phone", None, true);
     assert_eq!(
         publish,
         [
-            "sinex.ingress.phone",
             "_SINEX_BACKUP.phone.>",
             "sinex.connect.phone",
             "sinex.recorded.phone",
             "sinex.materials.phone",
-            "sinex.lifecycle.phone",
             "sinex.replay_scope.phone",
             "sinex.public_context.phone",
             "sinex.fetch_events.phone",
             "sinex.fetch_material.phone",
             "sinex.confirmed_consumer.phone",
-            "_INBOX.phone.>"
+            "_INBOX.phone.>",
+            "sinex.ingress.phone",
+            "sinex.lifecycle.phone",
         ]
     );
     assert_eq!(
@@ -50,7 +50,7 @@ fn producer_permissions_name_only_its_own_subjects() {
             "_INBOX.phone.>"
         ]
     );
-    let config = s.authorization(("sinexd", "pw"), &[("phone", "p\"w")], &[]);
+    let config = s.authorization(("sinexd", "pw"), &[("phone", "p\"w")], &[], &["phone"]);
     assert!(
         config.contains(r#"user: "phone", password: "p\"w""#),
         "{config}"
@@ -184,7 +184,8 @@ fn producer_output_ordinals_round_trip_without_narrowing() {
 #[devkit::test]
 fn confirmed_consumer_permissions_are_exact_and_never_allow_admin_or_raw_reads() {
     let subjects = Subjects::sinex();
-    let (publish, subscribe) = subjects.producer_permissions("replica", Some("replica-scope"));
+    let (publish, subscribe) =
+        subjects.producer_permissions("replica", Some("replica-scope"), false);
     for allowed in [
         "$JS.API.CONSUMER.INFO.SINEX_CONFIRMED.sinex-replica-scope",
         "$JS.API.CONSUMER.MSG.NEXT.SINEX_CONFIRMED.sinex-replica-scope",
@@ -248,7 +249,7 @@ fn recorded_continuations_are_optional_comparisons_without_an_identity_override(
 #[devkit::test]
 fn backup_reply_inbox_is_apart_from_producer_inboxes() {
     let subjects = Subjects::sinex();
-    let (publish, subscribe) = subjects.producer_permissions("backup", None);
+    let (publish, subscribe) = subjects.producer_permissions("backup", None, false);
     assert!(
         !publish
             .iter()
@@ -317,6 +318,27 @@ fn ack_shapes_round_trip() {
             "{body}"
         );
     }
+}
+
+#[devkit::test]
+fn event_read_distinguishes_admitted_ids_from_execution_uuid() {
+    let ids = serde_json::json!({"events":[EventId::new()]});
+    let lookup = serde_json::json!({"execution":uuid::Uuid::now_v7(), "as_of":7});
+    assert!(matches!(
+        serde_json::from_value::<EventRead>(ids.clone()).unwrap(),
+        EventRead::ById(_)
+    ));
+    assert!(matches!(
+        serde_json::from_value::<EventRead>(lookup.clone()).unwrap(),
+        EventRead::Execution(ExecutionLookup {
+            as_of: Some(7),
+            include_contents: false,
+            ..
+        })
+    ));
+    let mut mixed = lookup;
+    mixed["events"] = ids["events"].clone();
+    assert!(serde_json::from_value::<EventRead>(mixed).is_err());
 }
 
 /// A fetched page item is one of an event, an erasure or a refusal naming
