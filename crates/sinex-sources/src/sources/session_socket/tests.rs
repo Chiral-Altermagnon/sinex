@@ -116,11 +116,13 @@ fn a_shell_report_written_by_the_integration_reads_back_as_itself() {
         exit_code: Some(1),
         session: Some("77".into()),
         atuin_id: None,
+        origin: Some("automation".into()),
         git_identity: None,
     };
     let Produced::Command(c) = parse(&shell_line(&report).to_string()).unwrap() else {
         panic!()
     };
+    assert_eq!(c.extra["execution_origin"], "automation");
     assert_eq!(
         (
             c.execution,
@@ -141,21 +143,35 @@ fn a_shell_report_written_by_the_integration_reads_back_as_itself() {
             report.session
         )
     );
-    assert!(c.extra.is_empty());
+    assert_eq!(c.extra.len(), 1);
 }
 
 #[devkit::test]
-fn sending_without_a_listener_fails_fast_and_a_listener_receives_one_line() {
+fn scoped_execution_capture_ignores_the_general_socket_and_pending_directory() {
     let dir = tempfile::tempdir().unwrap();
-    let socket = dir.path().join("session.sock");
-    let line = json!({"source": "shell", "event": "command"});
-    assert!(send(&socket, &line, Duration::from_millis(200)).is_err());
-    let listener = UnixListener::bind(&socket).unwrap();
-    send(&socket, &line, Duration::from_millis(200)).unwrap();
-    let (mut stream, _) = listener.accept().unwrap();
-    let mut received = String::new();
-    stream.read_to_string(&mut received).unwrap();
-    assert_eq!(received, format!("{line}\n"));
+    let legacy = dir.path().join("general.sock");
+    let context = sinex_source_core::discovery::DiscoveryContext {
+        runtime_dir: Some(dir.path().to_owned()),
+        environment: std::collections::BTreeMap::from([
+            ("SINEX_EXECUTION_CAPTURE".into(), "1".into()),
+            ("SINEX_SESSION_SOCKET".into(), legacy.display().to_string()),
+        ]),
+        ..Default::default()
+    };
+    queue_report(&legacy, &json!({"source":"neovim", "event":"private-old"})).unwrap();
+    let socket = default_path(&context).unwrap();
+    assert_eq!(socket, dir.path().join("sinex/executions.sock"));
+    queue_report(&socket, &json!({"source":"shell", "event":"command"})).unwrap();
+    assert_eq!(
+        capture(&socket, &dir.path().join("spool"), Some(Duration::ZERO)).unwrap(),
+        1
+    );
+    assert_eq!(
+        std::fs::read_dir(legacy.with_extension("pending"))
+            .unwrap()
+            .count(),
+        1
+    );
 }
 
 #[devkit::test]
@@ -500,7 +516,7 @@ fn command_reported_while_listener_down_arrives_after_start() {
     let spool = dir.path().join("spool");
     let line = json!({"source":"shell", "event":"command", "execution":"command-1",
         "shell":"bash", "host":"fixture", "command":"echo recorded", "started_at":"2026-01-01T00:00:00Z"});
-    send_or_queue(&socket, &line, Duration::from_millis(200)).unwrap();
+    queue_report(&socket, &line).unwrap();
     assert_eq!(capture(&socket, &spool, Some(Duration::ZERO)).unwrap(), 1);
     let material = driver(spool.clone(), "fixture".into())
         .poll(&Value::Null)
@@ -522,14 +538,15 @@ fn command_reported_while_listener_down_arrives_after_start() {
 }
 
 #[devkit::test]
-fn send_deadline_queues_the_complete_report() {
+fn queue_keeps_a_complete_large_output_report() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("session.sock");
-    let _listener = UnixListener::bind(&socket).unwrap();
-    // A listening peer that never reads cannot accept this complete report
-    // into its socket buffer before the send deadline.
-    let line = json!({"source":"shell", "event":"command", "command":"x".repeat(8 << 20)});
-    send_or_queue(&socket, &line, Duration::from_millis(1)).unwrap();
+    let line = json!({
+        "source":"kitty", "event":"cmd_end",
+        "execution":"01900000-0000-7000-8000-000000000001",
+        "output_coverage":"partial","output":"x".repeat(8 << 20)
+    });
+    queue_output(&socket, &line).unwrap();
     let spool = dir.path().join("spool");
     let writer = Arc::new(Mutex::new(
         SpoolWriter::open(&spool, Rotation::default()).unwrap(),
