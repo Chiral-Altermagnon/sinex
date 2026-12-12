@@ -15,10 +15,20 @@ One transaction admits a batch:
 1. allocates commit positions from the counter row, as its first statement;
 2. registers material references and extents;
 3. checks kinds, schemas, origin, time and parents (each parent live, not tombstoned);
-4. classifies every row against the live tables by its record coordinates and source record key ([events.md](events.md#identity)), resolving duplicates within the batch the same way;
+4. ranks the batch by [record identity and reading order](events.md#identity), then classifies each winner against the live reading and records any later confirmations;
 5. inserts events, each carrying its commit position, `event_children` rows and live-table rows; writes archive changes with their chains and material status;
 6. writes dirty keys, record failures, cursors, carry and reader memory, frame acknowledgments and the operation row;
 7. checks cancellation once more, then commits.
+
+Before archiving or assigning reading orders, the writer checks the record
+origin of every offered event, including repeats, and the locations of failed
+and removed records. Each must cite a registered live material at a decoded
+byte offset from zero through its length, inclusive. Replay also checks every
+material in scope. Keyed built-in readings require an immutable input.
+The writer uses the facts it just inserted for a new material and looks up
+other distinct material IDs in pages of 256 within the same transaction.
+A repeated registration still needs that lookup. An invalid citation refuses
+the batch, including its progress and any registrations.
 
 A caller that planned its batch against committed state supplies a
 precondition, which the writer runs inside this transaction before
@@ -69,7 +79,7 @@ the admitted population or changing class inheritance.
 - **Cursors commit with what they cover** and never move past data that was neither admitted nor recorded as failed.
 - **A transient database or transport failure** is retryable with committed progress unchanged; it is never reported as a parse failure or as an empty success.
 - **An all-suppressed or empty poll** still saves its legitimate progress.
-- Refusals of frames from outside producers become record failures on their material and never stall capture; see [producers.md](producers.md).
+- The writer records an outside producer's content refusal against each distinct, attributable record in the same transaction as the frame refusal. A frame with no attributable record cannot advance the binding this way. See [producers.md](producers.md).
 
 ## Commit log and positions
 
@@ -103,10 +113,13 @@ PostgreSQL with TimescaleDB is the one transactional store.
 
 **Liveness is recorded per record, for every kind,** because replay works on arbitrary records within a material, not only whole materials.
 
-- Two side tables are written in the event's transaction: one live reading per record coordinates, kind and output index; and one per `(source, kind, source record key)` for keyed kinds.
-- The live row is narrow: record key hash, reading ID, reading order and record hash. The record hash makes suppress-or-supersede one comparison; the narrow row keeps the live tables small enough for the classification snapshot.
-- Classification materializes only incoming metadata, encoding each record key once with the stored-key encoder. After ranking duplicates, each winning row probes the live table by its complete unique key. Payloads stay in the staging table, and live-key history is not joined into the incoming batch. The whole comparison uses the admission transaction's snapshot.
-- **Records of a new material are not probed.** Admission registers a material before any event cites it, so a material the transaction itself registered has no live row by record coordinates; its records are compared only with each other. Keyed readings are always probed, since a key outlives its material.
+- Each live reading has one row in one of two narrow tables. `core.live_equivalence` addresses it by source, kind and encoded key. `core.live_locations` addresses a keyless reading by material, offset, kind and output index. The reading itself retains its exact origin in either case.
+- Classification ranks staged metadata without payloads, probes the winning subject by its complete unique key and compares order and hash once. For an existing keyless slot, admission checks the source on the exact live event. It rejects conflicting source namespaces within the batch or against the stored reading.
+- The writer applies replacements and confirmations by the selected live event ID before discarding suppressed offers. A confirmation advances the live comparison order in the same transaction as source progress. It emits no event, archive change or commit position. Derived outputs still advance their order only on admission.
+- **Writer assignment** starts above the greater of the live comparison order and the [producer counter](producers.md#write-identity). The counter is keyed by source, kind and a digest of the declared key or physical output. Only subjects requesting assignment need these indexed lookups. The writer processes offers in frame order, including suppressed offers, and raises counters once per distinct subject in the same transaction. An explicit offer below the live order can leave a lower counter. The live head still governs the next assignment.
+- **Leaving the live set** transfers the head's order, including confirmations, to the counter before removing the live row. A direct replacement already carries at least that order. Restore starts live comparison at the restored event's own order and leaves the assignment counter intact. Explicit replay can therefore admit an older order without lowering the next assignment.
+- **Schema 67** raises missing or low counters from archived events in one pass over their identities and orders, fetching 4,096 at a time. Live rows already cover their events. The upgrade leaves higher counters and live comparisons alone. It cannot recover confirmations discarded before they were recorded or orders lost to earlier tombstones.
+- **Classification skips live lookups for new record locations.** Admission registers a material before any event cites it, so a material the transaction itself registered has no live row by record coordinates; its records are compared only with each other. Keyed readings are always probed, since a key outlives its material.
 - **The primary key refuses a second live reading.** A reading classified as new inserts its live row, and a reading that replaces a live one updates that row. No write to the live tables resolves a conflict silently: a second live reading of one record or key is a refused transaction.
 - **Live intervals keep how far they reach.** A third side table, `core.live_intervals`, holds one row for each live event of an [interval kind](derivations.md#intervals-that-reach-a-window) that is open or reaches past its start: event ID, event type, the kind's narrowing value, start, and its end or, when the end is unknown, the bound its kind declares. Admission writes it from the staged batch, archiving deletes the row and restore writes it again, each in the liveness change's own transaction; a tombstoned event was archived first, so it has none. Compressed event chunks carry no index over a payload value, which is why the reach is kept beside the events. A GiST index over `(event type, narrowing, [start, end or bound])` answers which intervals that reach a known time contain an instant, and a partial B-tree lists the open ones; the text columns in that index need the `btree_gist` extension, which database preparation installs. A kind declared as an interval later, or given a bound later, gets its stored events' rows from its own upgrade step.
 - **Live outputs keep the range they cover.** `derivation.output_ranges` holds, for each key and live output of a type whose derivation declares it, the time the output covers; the batch that admits the output writes the row and archiving deletes it. It answers which stored outputs an input's range touches, with a GiST index over `(derivation, event type, [start, end])` for ended outputs and a B-tree over open ones by key ([derivations](derivations.md#stored-outputs-an-inputs-range-touches)).

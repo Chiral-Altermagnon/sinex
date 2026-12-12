@@ -25,6 +25,7 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 mod archive;
+mod citations;
 mod classify;
 mod derived;
 mod kinds;
@@ -34,8 +35,9 @@ pub mod replacement;
 mod write;
 
 pub(crate) use archive::{archive_at, live_chain, position, remove_live, restore_at};
+pub use citations::producer_replay_materials;
 pub use derived::{ComputedKey, DerivedScope, ReadMark, RefusedInput, RefusedWork};
-pub(crate) use derived::{mark_dirty, mark_inputs_dirty, mark_selected_dirty};
+pub(crate) use derived::{mark_dirty, mark_selected_dirty};
 pub(crate) use register::observed;
 
 /// What a keyed derivation's key function sees of an admitted or archived event.
@@ -298,20 +300,38 @@ pub(crate) async fn admit(
     let started = std::time::Instant::now();
     let registered: Option<&sinex_model::SourceProgress> = match &batch.kind {
         BatchKind::Source(progress) => Some(progress),
-        BatchKind::Ingress(frame) => frame.material.as_ref(),
+        BatchKind::Ingress(frame) => {
+            if let Some(progress) = &frame.material
+                && progress.source != frame.built_in_source
+            {
+                return Err(crate::Error::MaterialSource);
+            }
+            frame.material.as_ref()
+        }
         BatchKind::Derived { .. }
         | BatchKind::Api { .. }
         | BatchKind::Replay { .. }
         | BatchKind::ProducerReplay(_) => None,
     };
     let derived = derived::batch_scope(batch)?;
-    let mut new_materials = Vec::new();
-    if let Some(progress) = registered {
-        new_materials.extend(register::source(conn, progress).await?);
+    let new = if let Some(progress) = registered {
         if let Some(material) = &progress.material {
             required_blobs.insert(material.blob.clone());
         }
-    }
+        register::source(conn, progress).await?
+    } else {
+        None
+    };
+    let mut events: Vec<Event> = batch.events().cloned().collect();
+    let mut declarations = kinds::prepare(conn, batch, &mut events).await?;
+    let failures = citations::check(
+        conn,
+        batch,
+        new,
+        &events,
+        provenance.source_version.is_some(),
+    )
+    .await?;
     outcome.timings.insert("registration", started.elapsed());
     let started = std::time::Instant::now();
     for request in &batch.archive {
@@ -329,9 +349,6 @@ pub(crate) async fn admit(
     }
 
     outcome.timings.insert("replay_archive", started.elapsed());
-    let mut events: Vec<Event> = batch.events().cloned().collect();
-    let mut declarations = kinds::prepare(conn, batch, &mut events).await?;
-    register::built_in_inputs(conn, batch, &events).await?;
     let started = std::time::Instant::now();
     apply_privacy(conn, cache, batch, &mut events).await?;
     orders::assign(conn, batch, &mut events).await?;
@@ -377,23 +394,11 @@ pub(crate) async fn admit(
         let classified = classify::stage_and_classify(
             conn,
             &events,
-            &new_materials,
+            new.map(|m| m.id.0).as_slice(),
             select_outputs,
             &mut outcome,
         )
         .await?;
-        let known_materials = classified
-            .admit
-            .iter()
-            .filter_map(|&ord| {
-                events[usize::try_from(ord).expect("ord is an event index")].location()
-            })
-            .map(|(location, _)| location.material.0)
-            .filter(|id| !new_materials.contains(id))
-            .collect::<std::collections::BTreeSet<_>>();
-        let known_materials = known_materials.into_iter().collect::<Vec<_>>();
-        archive::require_live_materials(conn, &known_materials, "admitting readings from it")
-            .await?;
         match &batch.kind {
             BatchKind::Ingress(frame) => {
                 replacement::check_classified(conn, frame.replace.as_ref(), &events, &classified)
@@ -404,6 +409,9 @@ pub(crate) async fn admit(
             }
             _ => {}
         }
+        let started = std::time::Instant::now();
+        write::advance_heads(conn, &classified).await?;
+        outcome.timings.insert("advance_heads", started.elapsed());
         let started = std::time::Instant::now();
         sqlx::query!(
             "DELETE FROM admission_stage AS staged
@@ -481,7 +489,8 @@ pub(crate) async fn admit(
     }
     outcome.timings.insert("derived", started.elapsed());
     let started = std::time::Instant::now();
-    outcome.failures = write::record_failures(conn, batch).await?;
+    write::record_failures(conn, batch.run, &failures).await?;
+    outcome.failures = failures.len();
     if let BatchKind::Source(progress) = &batch.kind {
         write::save_position(conn, progress).await?;
     }
@@ -489,6 +498,7 @@ pub(crate) async fn admit(
         register::frame(
             conn,
             frame,
+            &batch.records,
             &outcome,
             frame_number.expect("named frame reserved its frame number"),
         )
@@ -673,31 +683,54 @@ async fn removed_at_source(
     batch: &Batch,
     events: &mut Vec<Event>,
 ) -> Result<usize> {
-    let before = events.len();
-    for request in &batch.archive {
-        if let ArchiveRequest::RemovedAtSource { locations } = request {
-            for live in crate::derivations::live_at(conn, locations).await? {
-                if live.record_state == sinex_model::RecordState::Removed {
-                    continue;
-                }
-                events.push(Event {
-                    id: sinex_model::EventId::new(),
-                    reading_order: ReadingOrder(live.reading_order.0.saturating_add(1)),
-                    record_hash: {
-                        let mut hash = blake3::Hasher::new();
-                        hash.update(&live.record_hash);
-                        hash.update(b"removed at source");
-                        *hash.finalize().as_bytes()
-                    },
-                    record_state: sinex_model::RecordState::Removed,
-                    replace: Some(sinex_model::ReplaceRule::ReplaceWhenNewer),
-                    validation: sinex_model::Validation::Unvalidated,
-                    ..live
-                });
-            }
-        }
+    let locations: std::collections::BTreeSet<_> = batch
+        .archive
+        .iter()
+        .filter_map(|request| match request {
+            ArchiveRequest::RemovedAtSource { locations } => Some(locations),
+            ArchiveRequest::Replay { .. } => None,
+        })
+        .flatten()
+        .collect();
+    if locations.is_empty() {
+        return Ok(0);
     }
-    Ok(events.len() - before)
+    let materials: Vec<_> = locations.iter().map(|l| l.material.0).collect();
+    let offsets: Vec<_> = locations
+        .iter()
+        .map(|l| {
+            i64::try_from(l.record_offset)
+                .map_err(|_| crate::Error::Invalid("record offset exceeds stored range".into()))
+        })
+        .collect::<Result<_>>()?;
+    let readings = sqlx::query_file_as!(
+        crate::event_row::EventRow,
+        "src/admission/withdrawals.sql",
+        &materials,
+        &offsets,
+    )
+    .fetch_all(conn)
+    .await?;
+    let count = readings.len();
+    for row in readings {
+        let order = row.reading_order.checked_add(1).ok_or_else(|| {
+            crate::Error::Invalid("source removal exceeds the stored reading order range".into())
+        })?;
+        let live = Event::try_from(row)?;
+        let mut hash = blake3::Hasher::new();
+        hash.update(&live.record_hash);
+        hash.update(b"removed at source");
+        events.push(Event {
+            id: EventId::new(),
+            reading_order: ReadingOrder(order),
+            record_hash: *hash.finalize().as_bytes(),
+            record_state: sinex_model::RecordState::Removed,
+            replace: Some(sinex_model::ReplaceRule::ReplaceWhenNewer),
+            validation: sinex_model::Validation::Unvalidated,
+            ..live
+        });
+    }
+    Ok(count)
 }
 
 #[cfg(test)]

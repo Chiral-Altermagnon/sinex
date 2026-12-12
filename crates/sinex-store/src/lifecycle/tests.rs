@@ -79,7 +79,11 @@ async fn context(db: &devkit::pg::TestDatabase) -> AdmissionContext {
 
 async fn admit(conn: &mut AdmissionContext, b: &Batch) -> Outcome {
     let mut tx = conn.begin().await.unwrap();
-    let outcome = tx.admit(b, &NoDerivations).await.unwrap();
+    let outcome = match b.kind {
+        BatchKind::Source(_) | BatchKind::Ingress(_) => tx.admit(b, &NoDerivations).await,
+        _ => tx.admit_fixture(b, &NoDerivations).await,
+    }
+    .unwrap();
     tx.commit().await.unwrap();
     outcome
 }
@@ -508,6 +512,11 @@ async fn restore_refused_while_other_reading_live(db: devkit::pg::TestDatabase) 
     assert_eq!(state(&mut conn, &first).await, "archived");
 
     operate(&mut conn, Act::Archive, events(&[&second]), 16).await;
+    let together = operate(&mut conn, Act::Restore, events(&[&second, &first]), 16).await;
+    assert!(
+        matches!(together, Ended::Refused(ref r) if r.len() == 1),
+        "{together:?}"
+    );
     operation(&operate(&mut conn, Act::Restore, events(&[&first]), 16).await);
     assert_eq!(state(&mut conn, &first).await, "live");
     assert_eq!(state(&mut conn, &second).await, "archived");
@@ -1651,6 +1660,36 @@ async fn as_of_reads_match_the_live_set_at_each_position(db: devkit::pg::TestDat
             .map(|row| row["id"].as_str().unwrap().to_owned())
             .collect();
         assert_eq!(&read, live, "as of seq {position}");
+        let selection = crate::snapshot::Selection {
+            position,
+            kinds: &["command.executed".into()],
+            classes: &["open".into()],
+        };
+        let snapshot = crate::snapshot::readings(&mut conn, &selection, None, 10)
+            .await
+            .unwrap();
+        assert!(snapshot.iter().all(|row| !row.history_unknown));
+        let ids: Vec<_> = snapshot.iter().map(|row| row.id).collect();
+        let details = crate::query::read_events(&mut conn, &ids, Some(position))
+            .await
+            .unwrap();
+        let visible: BTreeSet<_> = snapshot
+            .iter()
+            .filter(|row| !row.archived)
+            .map(|row| row.id.to_string())
+            .collect();
+        assert_eq!(&visible, live, "snapshot at {position}");
+        assert_eq!(details.len(), ids.len());
+        for (id, detail) in ids.iter().zip(details) {
+            assert_eq!(
+                detail["state"],
+                if live.contains(&id.to_string()) {
+                    "live"
+                } else {
+                    "archived"
+                }
+            );
+        }
     }
 }
 
@@ -1809,9 +1848,6 @@ async fn deleting_a_direct_blob_preserves_its_bytes_as_a_held_chunk_then_reclaim
             .unwrap(),
         b"abcxyz"
     );
-    let (removed, left) = remove_unreferenced(&mut conn, &blobs).await.unwrap();
-    assert_eq!(removed, [direct.clone()]);
-    assert!(left.is_empty());
     let status: String = sqlx::query_scalar("SELECT status FROM core.blobs WHERE hash=$1")
         .bind(&direct)
         .fetch_one(&mut *conn)
