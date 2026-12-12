@@ -31,7 +31,7 @@ Output indices are zero-based unsigned 64-bit integers on public interfaces. Sto
 
 **The ID is the reading's, never the content's.** There is no content-derived ID and no idempotency by ID, because a new read is a new observation. (ruling 2026-05-07, cc:5fdffc35-be4a-457f-bb6b-4caa52b152c3:ae53f63b-8e16-4ec8-b34b-1fd830c88415). (ruling 2026-03-06, codex:019cbc74-e62a-7d93-987c-4848ca636a75@2026-03-06T00:00Z).
 
-- **One origin** (the code's `one_origin`) is enforced four times: by the builder (no build without an origin), by the wire format (both and neither are refused), by a database CHECK, and by a non-empty parent-list type.
+- **One origin.** The builder requires one origin, the wire format refuses both and neither, and the parent-list type requires a member. The database checks the staged origin, the material and offset pair, and both directions of the [link between a derived row and its parents](admission.md#storing-parents).
 - **Events are built only through the builder,** so origin, time and key rules cannot be bypassed by a struct literal.
 - **Stored events are never changed.** Anything about an event changes through a new reading or a lifecycle transition. Only the writer's database role inserts; a trigger refuses every UPDATE and every DELETE of an event row, with no session-flag exception. The one change an event row ever takes is [tombstoning](lifecycle.md#tombstone), which clears an archived reading's payload and keeps its skeleton.
 - **Payloads are typed** against a registered kind schema; an unregistered type is refused ([kind registration](producers.md#kind-registration)). A changed payload is a new kind version, and stored events are read under the schema they were admitted with. The registered schema includes the doc comments of the payload types and the names of the types it refers to, so rewording one of those comments or renaming such a type is a change of the kind too: a deployed database refuses a build that declares a registered version differently.
@@ -45,7 +45,7 @@ Events are hierarchical interpretations, which the operator calls the core featu
 - **Every level is a stored event with exact parents**, so it is citable, archivable and derivable from. Recipe answers, figures, findings, activity sessions, episodes, context packs, narratives and forecasts are stored events ([higher layer](higher-layer.md)).
 - **Nothing at the top is ephemeral.** Results are computed when their inputs are admitted; a derivation computed on request says why.
 - **Derived events are admitted through the same admission path** as read ones ([admission](admission.md)), recomputed on dirty keys ([derivations](derivations.md)).
-- **Keyed aggregates cite read ranges, not every parent.** An aggregate (a day's figure, an episode) cites its parents as the read ranges it recorded (scope, kinds and a commit-position interval), so a figure over millions of inputs carries one parent entry per range. Per-event outputs keep exact parent IDs. How the lifecycle walks these ranges is in [whole chains](lifecycle.md#whole-chains-move-together); how ranges are recorded is in [derivations](derivations.md).
+- **A reading cites the exact parents its producer used.** Their order and repeated references are part of the reading. A [keyed computation](derivations.md) can read more than it uses. Its read ranges determine when to recompute, including when a formerly empty range gains a reading. An interval can see thousands of unchanged refreshes and cite only those that affected its state. [Whole-chain operations](lifecycle.md#whole-chains-move-together) follow the actual citations.
 
 ## Seven kinds of the same
 
@@ -175,9 +175,11 @@ A kind declares what marks a reading removed: a field holding the removal's time
 
 ### Alignment of rewritten histories
 
-A rewritten revision's records are aligned with the previous revision's. A matched record keeps its key; an unmatched one gets a new key; ambiguity only ever creates records, never merges them. Alignment covers the whole history at any length, with no tail window. The alignment procedure per input shape is in [sources](sources.md).
+A rewritten revision's records are aligned with the previous revision's. A matched record keeps its key. An unmatched record gets a new key. Equal records consume distinct previous locations, one per match. Append files align against the previous revision's bounded tail (16 MiB of record bytes or 200,000 records, allowing one longer record). Records older than this tail can be read again during a rewrite. The alignment procedure per input shape is in [sources](sources.md).
 
-A matched record's reading stays where it was first read, in an earlier revision's material. The rewrite's material names the records it kept and where each one's reading is (`kept` in its manifest), so a later rewrite that drops such a record removes that reading, in the same process or after a restart.
+A matched record's reading stays where it was first read. An aligned append material lists exactly the fresh framed ranges in `records`. Its ordered `kept` runs map the other framed ranges to their original material and byte offset. A part with neither field reads every framed record at its own location. At restart, Sinex checks this partition against the admitted prefix and rebuilds the bounded tail directly from those locations. A later rewrite can remove the original reading even after a restart. Missing, conflicting, unordered, or overflowing location evidence stops restoration without changing the committed cursor or stored material.
+
+Stores created before append rewrites recorded their kept locations need a finite custody check before activation if they contain such rewrites. The current writer provides the complete partition at admission. Ordinary restart takes retained locations from that evidence without reading predecessor revisions to reconstruct them.
 
 ## Citations
 

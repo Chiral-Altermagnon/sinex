@@ -63,11 +63,13 @@ The current in-daemon `analysis.products` derivation reads admitted
 `analysis.request` questions,
 selected daily figures and `source.coverage` observations. It stores panels,
 recipe answers, findings and daily context packs. An empty or not-estimable answer
-keeps its request as a parent. Questions reuse their identity; changed
-inputs replace the complete output set. The selected coverage retains the latest
-read status per source binding and host, including failure reasons, alongside the
-declared intervals that overlap the question. A running process or a successful
-read without declared temporal bounds does not establish observed coverage.
+keeps its request as a parent. Questions reuse their identity and changed
+inputs replace the complete output set. A saved question cites live observations
+whose intervals overlap its period. The daily brief reports failed or partial
+reads overlapping its day. The [sources relation](sources.md#source-health)
+reports the latest binding status independently of saved questions. A running
+process or a successful read without declared temporal bounds does not
+establish observed coverage.
 
 The [analysis application](evidence.md) will own these questions and products.
 It must react to new evidence or coverage whose range overlaps a question,
@@ -100,7 +102,7 @@ Registration is validated at start. Unknown types, dependency cycles and unimple
 
 A keyed derivation reads outward until its semantic stop: a genuine gap, a matching closing transition, or the end of stored evidence.
 
-- It records the ranges it read for each key, empty ranges included: scope, kinds and the commit-position interval read. These ranges are also how a keyed aggregate cites its parents ([payload](#the-common-payload-contract)). Any later insertion, change of time or scope, replacement or lifecycle transition intersecting those ranges marks the key dirty.
+- It records the ranges it read for each key, even empty ones. Any later insertion, change of time or scope, replacement or lifecycle transition intersecting those ranges marks the key dirty. The reading separately cites each input that contributed to it. A range alone cannot recover that choice when a reducer skipped a row or a past payload has been removed.
 - When a computation replaces output coverage, admission checks inputs
   committed, archived or restored between its snapshot and the writer lock
   against the newly selected coverage. The same overlap rules apply as at
@@ -283,7 +285,7 @@ Every stored output carries:
 
 - a registered typed payload and its key;
 - three clocks, source and producer version;
-- its parents, complete and never truncated. A per-event output names its exact parent event IDs. A keyed aggregate cites its parents as the read ranges it recorded, each a scope, kinds and commit-position interval whose members are exactly the live events in it at that position; `event_children` holds one row per range, and the lifecycle walk from an event finds the aggregates whose ranges contain it;
+- its [ordered parent IDs](admission.md#storing-parents), complete across per-event and keyed outputs. Multiple readings can refer to the same stored sequence. A lifecycle walk finds every output citing an input, including older revisions, without replaying a producer.
 - coverage where the output is a measure: which sources could observe, over which interval, in which state (`observed`, `partial`, `recorded_unknown_coverage`, or `missing` with a reason);
 - for a profile-driven output, the profile name and version and its effective parameters;
 - `provisional: true` on a provisional value while a trailing window may still change.

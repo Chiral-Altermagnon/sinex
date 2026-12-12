@@ -6,6 +6,7 @@
 use crate::discovery::CapturePlan;
 use crate::sources;
 use serde_json::Value;
+use sinex_protocol::ProducerHello;
 use sinex_source_core::binding::{Binding, InputFormat, Reader, Settings};
 use sinex_source_core::capture::CaptureStop;
 use sinex_source_core::drivers::producer::{Error, Position, Producer, Store};
@@ -23,6 +24,24 @@ pub struct Connection {
     pub subjects: sinex_protocol::Subjects,
     pub producer: String,
     pub upload: bool,
+}
+
+impl Connection {
+    async fn connect(&self, hello: &ProducerHello, store: &Store) -> Result<Producer, Error> {
+        let producer = Producer::connect(
+            &self.url,
+            self.password_file.as_deref(),
+            self.subjects.clone(),
+            &self.producer,
+            hello,
+        )
+        .await?;
+        Ok(if self.upload {
+            producer.upload_bytes(store.clone())
+        } else {
+            producer
+        })
+    }
 }
 
 #[derive(Default)]
@@ -141,7 +160,7 @@ fn start(
         .reader
         .ok_or_else(|| format!("{}: no spool reader", k.name))?)(&binding)?
     .into_polled()?;
-    let source = sources::source_for(&binding)?;
+    let source = sources::source_in_format(k, &binding)?;
     let spool = reader
         .spool()
         .ok_or_else(|| format!("{}: no spool reader", binding.name))?;
@@ -320,7 +339,7 @@ fn extend(
     positions: &Path,
     failed: &tokio::sync::mpsc::UnboundedSender<String>,
     context: &DiscoveryContext,
-) -> bool {
+) -> Result<bool, String> {
     let before = lives.len();
     lives.retain(|live| !plan.exclude.contains(&live.binding.source));
     let mut changed = before != lives.len();
@@ -334,39 +353,30 @@ fn extend(
                 .thread
                 .as_ref()
                 .is_some_and(|thread| !thread.is_finished())
-                && existing.binding.settings == binding.settings
+                && existing.binding == binding
             {
                 continue;
             }
             existing.capture.stop();
-            match start(format, binding, positions, failed.clone(), context) {
-                Ok(live) => {
-                    *existing = live;
-                    changed = true;
-                }
-                Err(error) => eprintln!("{}: {error}", format.name),
-            }
+            *existing = start(format, binding, positions, failed.clone(), context)?;
         } else {
-            match start(format, binding, positions, failed.clone(), context) {
-                Ok(live) => {
-                    lives.push(live);
-                    changed = true;
-                }
-                Err(error) => eprintln!("{}: {error}", format.name),
-            }
+            lives.push(start(format, binding, positions, failed.clone(), context)?);
         }
+        changed = true;
     }
-    changed
+    Ok(changed)
 }
 
-fn declaration(lives: &[Live]) -> sinex_protocol::ProducerHello {
-    let mut declaration = sinex_protocol::ProducerHello::default();
-    for live in lives {
-        declaration.class = declaration.class.max(live.source.spec().class);
+fn declaration<'a>(
+    sources: impl IntoIterator<Item = &'a dyn Source>,
+    context: &DiscoveryContext,
+) -> ProducerHello {
+    let mut declaration = ProducerHello::default();
+    for source in sources {
+        declaration.class = declaration.class.max(source.spec().class);
         declaration.event_types.extend(
-            live.source
-                .spec()
-                .event_types
+            source
+                .publication_kinds(context)
                 .iter()
                 .map(|name| (*name).to_owned()),
         );
@@ -394,7 +404,6 @@ where
     F: FnMut() -> Result<CapturePlan, String>,
 {
     let mut selected_at = Instant::now();
-    let mut declaration = declaration(lives);
     let mut producer: Option<Producer> = None;
     let mut backup_responder = None;
     let backup_bindings = Arc::new(std::sync::Mutex::new(
@@ -413,9 +422,8 @@ where
             };
             match select() {
                 Ok(plan) => {
-                    if extend(lives, plan, positions, &failed, context) {
+                    if extend(lives, plan, positions, &failed, context)? {
                         health_bindings.send_replace(monitored(lives));
-                        declaration = self::declaration(lives);
                         backup_responder = None;
                         producer = None;
                         *backup_bindings.lock().unwrap() =
@@ -439,21 +447,9 @@ where
             continue;
         }
         if producer.is_none() {
-            match Producer::connect(
-                &connection.url,
-                connection.password_file.as_deref(),
-                connection.subjects.clone(),
-                &connection.producer,
-                &declaration,
-            )
-            .await
-            {
+            let hello = declaration(lives.iter().map(|live| live.source.as_ref()), context);
+            match connection.connect(&hello, store).await {
                 Ok(connected) => {
-                    let connected = if connection.upload {
-                        connected.upload_bytes(store.clone())
-                    } else {
-                        connected
-                    };
                     let state = positions.to_owned();
                     let bindings = backup_bindings.clone();
                     backup_responder = Some(
@@ -569,7 +565,7 @@ async fn produce_spool(
         .position(&live.binding.name, positions, store)
         .await?;
     if recovering {
-        remove_passed(live, &position)?;
+        remove_passed(live.reader.as_mut(), &live.health, &position)?;
         return Ok(true);
     }
     let acquired = live.reader.poll(&position.cursor)?;
@@ -585,13 +581,17 @@ async fn produce_spool(
         )
         .await?;
     let committed = Position::load(positions, &live.binding.name)?;
-    remove_passed(live, &committed)?;
+    remove_passed(live.reader.as_mut(), &live.health, &committed)?;
     Ok(had_material)
 }
 
-fn remove_passed(live: &mut Live, position: &Position) -> Result<(), Error> {
+fn remove_passed(
+    reader: &mut dyn Reader,
+    counter: &sinex_source_core::drivers::spool_health::Counter,
+    position: &Position,
+) -> Result<(), Error> {
     {
-        let mut health = live.health.lock().unwrap();
+        let mut health = counter.lock().unwrap();
         health.capture_failures = position.capture_failures.len();
         health.last_capture_failure = position
             .capture_failures
@@ -614,20 +614,30 @@ fn remove_passed(live: &mut Live, position: &Position) -> Result<(), Error> {
         )
         .expect("paths serialize");
     }
-    live.reader.committed(&cursor)?;
+    reader.committed(&cursor)?;
     Ok(())
 }
 
 /// Drain finished spools without starting capture. The caller stops the producer first.
 pub async fn drain(
-    producer: &mut Producer,
+    connection: &Connection,
     store: &Store,
     positions: &Path,
+    context: &DiscoveryContext,
     bindings: Vec<(&'static InputFormat, Binding)>,
 ) -> Result<(), String> {
+    let sources = bindings
+        .iter()
+        .map(|(format, binding)| sources::source_in_format(format, binding))
+        .collect::<Result<Vec<_>, _>>()?;
+    let hello = declaration(sources.iter().map(Box::as_ref), context);
+    let mut producer = connection
+        .connect(&hello, store)
+        .await
+        .map_err(|e| e.to_string())?;
     let publication = producer.publication();
     let _publication = publication.enter().await;
-    for (format, binding) in bindings {
+    for ((format, binding), source) in bindings.into_iter().zip(sources) {
         let position = producer
             .position(&binding.name, positions, store)
             .await
@@ -649,7 +659,6 @@ pub async fn drain(
             }
             Err(error) => return Err(format!("{}: {error}", binding.input.display())),
         }
-        let source = sources::source_for(&binding)?;
         let mut reader =
             (format
                 .reader
@@ -679,23 +688,7 @@ pub async fn drain(
                 .await
                 .map_err(|e| e.to_string())?;
             let committed = Position::load(positions, &binding.name).map_err(|e| e.to_string())?;
-            let mut cursor = committed.cursor.clone();
-            if !committed.capture_failures.is_empty() {
-                cursor["keep_files"] = serde_json::to_value(
-                    committed
-                        .capture_failures
-                        .iter()
-                        .flat_map(|failure| {
-                            failure
-                                .ranges
-                                .iter()
-                                .map(|range| range.path.as_os_str().as_bytes().to_vec())
-                        })
-                        .collect::<Vec<_>>(),
-                )
-                .expect("paths serialize");
-            }
-            reader.committed(&cursor).map_err(|e| e.to_string())?;
+            remove_passed(reader.as_mut(), &counter, &committed).map_err(|e| e.to_string())?;
             if !had_material {
                 break;
             }

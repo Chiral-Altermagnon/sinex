@@ -2,38 +2,6 @@ use super::*;
 use serde_json::Value;
 use sqlx::{Executor, types::Uuid};
 
-pub(super) async fn before_lifecycle_state(conn: &mut PgConnection) {
-    drop_event_time_check(conn).await;
-    super::status_readings::restore_fusion_liveness_column(conn).await;
-    conn.execute(include_str!("../../tests/fixtures/lifecycle-v60.sql"))
-        .await
-        .unwrap();
-    for view in crate::description::Description::current().views {
-        conn.execute(
-            view.statement
-                .replacen("CREATE VIEW", "CREATE OR REPLACE VIEW", 1)
-                .as_str(),
-        )
-        .await
-        .unwrap();
-    }
-    conn.execute("DROP VIEW audit.archived_v61").await.unwrap();
-    conn.execute(
-        "DROP TABLE derivation.outputs;
-         CREATE TABLE derivation.outputs (
-           derivation text NOT NULL, key jsonb NOT NULL, event_id uuid NOT NULL,
-           PRIMARY KEY (derivation, key, event_id)
-         );
-         CREATE INDEX outputs_event ON derivation.outputs (event_id)",
-    )
-    .await
-    .unwrap();
-    conn.execute(crate::output_ranges::TABLE).await.unwrap();
-    for index in crate::output_ranges::INDEXES {
-        conn.execute(*index).await.unwrap();
-    }
-}
-
 pub(super) async fn archive_v60(conn: &mut PgConnection, ids: &[Uuid], position: i64) {
     sqlx::query(
         "WITH added AS (
@@ -173,7 +141,7 @@ async fn archive_position_upgrade_preserves_seeks_ordinals_and_normal_open(
     let url = db.url(None);
     let mut conn = PgConnection::connect(&url).await.unwrap();
     let fresh = catalog(&mut conn).await.unwrap();
-    drop_event_time_check(&mut conn).await;
+    event_layout_before_time_check(&mut conn).await;
     conn.execute(
         "CREATE INDEX archive_changes_position ON audit.archive_changes (event_id, commit_seq DESC);
          UPDATE sinex_schema.applied SET version=65;
