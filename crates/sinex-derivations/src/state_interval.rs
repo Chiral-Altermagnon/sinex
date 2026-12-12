@@ -24,15 +24,14 @@
 //! identified by its starting reading's record location: its end moves as
 //! later readings arrive, its start does not.
 use crate::derived_event::derived;
-use crate::{
-    AffectedRange, Computed, Env, InputQuery, InputRange, KeyState, KeyView, Keyed, Kind,
-    Neighbour, OutputRange,
-};
+use crate::{Computed, Env, InputQuery, InputRange, KeyState, KeyView, Keyed, Kind, Neighbour};
 use serde_json::Value;
+use sinex_model::derivation::{AffectedRange, OutputRange};
 use sinex_model::event_types::{IntervalTimeBoundary, IntervalTimeEvidence, StateInterval};
 use sinex_model::state_transition::{self, SubjectField};
 use sinex_model::{Event, EventPayload, Origin, Timestamp};
 use std::collections::BTreeMap;
+use std::sync::LazyLock;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Interruption {
@@ -44,20 +43,24 @@ pub enum Interruption {
 
 impl Interruption {
     /// The neighbour query that finds the next interruption of this kind.
-    fn neighbour(self) -> Neighbour {
+    fn neighbour(self) -> &'static Neighbour {
+        // Classification runs for every event in a fold, including all
+        // ordinary transitions. Build the two predicates once.
+        static SUSPEND: LazyLock<Neighbour> = LazyLock::new(|| Neighbour {
+            kinds: vec![Kind::all("sleep.started")],
+            per: Some("host"),
+            count: 1,
+            lifetime: None,
+        });
+        static AFK: LazyLock<Neighbour> = LazyLock::new(|| Neighbour {
+            kinds: vec![Kind::only("presence.span", &[("status", "afk")])],
+            per: Some("scope"),
+            count: 1,
+            lifetime: None,
+        });
         match self {
-            Self::Suspend => Neighbour {
-                kinds: vec![Kind::all("sleep.started")],
-                per: Some("host"),
-                count: 1,
-                lifetime: None,
-            },
-            Self::Afk => Neighbour {
-                kinds: vec![Kind::only("presence.span", &[("status", "afk")])],
-                per: Some("scope"),
-                count: 1,
-                lifetime: None,
-            },
+            Self::Suspend => &SUSPEND,
+            Self::Afk => &AFK,
         }
     }
 
@@ -172,6 +175,14 @@ pub const RULES: &[IntervalRule] = &[
 
 pub fn rule(state_kind: &str) -> Option<&'static IntervalRule> {
     RULES.iter().find(|r| r.state_kind == state_kind)
+}
+
+fn affected_rules<'a>(input: &'a KeyView<'_>) -> impl Iterator<Item = &'static IntervalRule> + 'a {
+    let stop = Interruption::of(input.event_type, input.payload);
+    RULES.iter().filter(move |r| {
+        r.event_types.contains(&input.event_type)
+            || stop.is_some_and(|kind| r.ended_by.contains(&kind))
+    })
 }
 
 /// Every event type any rule reads, as transitions, spans or interruptions.
@@ -492,22 +503,12 @@ impl Keyed for StateIntervals {
         let Ok(day) = env.time_settings.day(t) else {
             return vec![];
         };
-        let interruption = Interruption::of(input.event_type, input.payload);
-        machine.extend(
-            RULES
-                .iter()
-                .filter(|r| {
-                    r.event_types.contains(&input.event_type)
-                        || interruption.is_some_and(|f| r.ended_by.contains(&f))
-                })
-                .map(|r| {
-                    StateKey::Rule(crate::keys::RuleDayKey {
-                        state: r.state_kind.into(),
-                        day,
-                    })
-                })
-                .collect::<Vec<_>>(),
-        );
+        machine.extend(affected_rules(input).map(|rule| {
+            StateKey::Rule(crate::keys::RuleDayKey {
+                state: rule.state_kind.into(),
+                day,
+            })
+        }));
         machine
     }
 
@@ -523,7 +524,7 @@ impl Keyed for StateIntervals {
         let start = env.time_settings.day_start(day).ok()?;
         let end = env.time_settings.day_end(day).ok()?;
         let kinds: Vec<_> = r.event_types.iter().map(|kind| Kind::all(kind)).collect();
-        let interruptions: Vec<_> = r.ended_by.iter().map(|f| f.neighbour()).collect();
+        let interruptions: Vec<_> = r.ended_by.iter().map(|f| f.neighbour().clone()).collect();
         let mut inputs = kinds.clone();
         for kind in interruptions.iter().flat_map(|n| &n.kinds) {
             if !inputs.iter().any(|k| k.event_type == kind.event_type) {
@@ -634,13 +635,8 @@ impl Keyed for StateIntervals {
         // refreshed one has no output to find. Its first transition depends
         // on this day, but subsequent transitions have their own predecessor.
         let stop = Interruption::of(input.event_type, input.payload);
-        let types: Vec<_> = RULES
-            .iter()
-            .filter(|rule| {
-                matches!(rule.shape, Shape::AdjacentTransitions)
-                    && (rule.event_types.contains(&input.event_type)
-                        || stop.is_some_and(|kind| rule.ended_by.contains(&kind)))
-            })
+        let types: Vec<_> = affected_rules(input)
+            .filter(|rule| matches!(rule.shape, Shape::AdjacentTransitions))
             .flat_map(|rule| rule.event_types.iter().copied())
             .collect();
         if types.is_empty() {
@@ -662,23 +658,25 @@ impl Keyed for StateIntervals {
     }
 
     fn affected_ranges(&self, input: &KeyView<'_>, _: &Env) -> Vec<AffectedRange> {
-        // A presence span belongs to its starting day. Only an AFK span can
-        // also close a focus or workspace interval that started earlier.
-        if input.event_type == "presence.span"
-            && Interruption::of(input.event_type, input.payload).is_none()
-        {
+        let Some(at) = input.ts_orig else {
             return vec![];
-        }
-        input
-            .ts_orig
-            .map(|at| {
-                vec![AffectedRange {
-                    output_type: StateInterval::EVENT_TYPE,
-                    start: at,
-                    end: at,
-                }]
+        };
+        // A span carries both its ends. Only a transition or interruption
+        // can change a state that began earlier, possibly on another day.
+        let desktop = affected_rules(input)
+            .filter(|rule| matches!(rule.shape, Shape::AdjacentTransitions))
+            .map(|rule| rule.state_kind);
+        machine::states(input.event_type)
+            .iter()
+            .copied()
+            .chain(desktop)
+            .map(|state| AffectedRange {
+                output_type: StateInterval::EVENT_TYPE,
+                key_field: Some(("state", state)),
+                start: at,
+                end: at,
             })
-            .unwrap_or_default()
+            .collect()
     }
 
     fn key_state(&self, _key: &Self::Key, _env: &Env) -> KeyState {

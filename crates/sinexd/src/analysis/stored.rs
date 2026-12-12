@@ -12,9 +12,9 @@ use sinex_analysis::coverage::Coverage;
 use sinex_analysis::panel::{self, DayFigure};
 use sinex_derivations::derived_event::derived;
 use sinex_derivations::figures::{METRICS, Metric};
-use sinex_derivations::{AffectedRange, Computed, Env, KeyView, Keyed, OutputRange};
+use sinex_derivations::{Computed, Env, KeyView, Keyed};
 use sinex_model::Event;
-use sinex_model::derivation::{InputQuery, Kind};
+use sinex_model::derivation::{AffectedRange, InputQuery, Kind, OutputRange};
 use sinex_model::event_types::analysis::*;
 use sinex_model::event_types::coverage::{CoverageState, SourceCoverage};
 use sinex_model::event_types::work::ContextPack;
@@ -119,6 +119,7 @@ impl Keyed for StoredProducts {
             .and_then(|v| serde_json::from_value(v.clone()).ok())
             .unwrap_or(start);
         vec![AffectedRange {
+            key_field: None,
             output_type: "analysis.panel",
             start,
             end,

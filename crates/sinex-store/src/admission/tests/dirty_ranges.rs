@@ -2,6 +2,7 @@
 //! live output covers, kept when it is admitted and dropped when it is
 //! archived, independently of how much a derivation has stored.
 use super::*;
+use sinex_model::derivation::OutputRange;
 use std::collections::BTreeSet;
 
 const NAME: &str = "fixture.dirty_ranges";
@@ -19,31 +20,33 @@ impl DirtyKeys for Ranges {
     fn keys(&self, _: &KeyInput<'_>) -> Vec<(String, Value)> {
         vec![]
     }
-    fn output_ranges(&self) -> Vec<crate::OutputRange> {
-        vec![crate::OutputRange {
-            derivation: NAME,
-            output_type: KIND,
-            start_field: "start",
-            end_field: "end",
-            open_field: Some("open"),
-            fence_field: Some("fence"),
-        }]
+    fn output_ranges(&self, derivation: &str) -> &'static [OutputRange] {
+        match derivation {
+            NAME => &[OutputRange {
+                output_type: KIND,
+                start_field: "start",
+                end_field: "end",
+                open_field: Some("open"),
+                fence_field: Some("fence"),
+            }],
+            _ => &[],
+        }
     }
-    fn affected_ranges(&self, input: &KeyInput<'_>) -> Vec<AffectedRange> {
+    fn affected_ranges(&self, input: &KeyInput<'_>) -> Vec<(&'static str, AffectedRange)> {
         let (start, end) = match input.payload.get("asked") {
             Some(asked) => (
-                at(asked[0].as_i64().unwrap()).0,
-                at(asked[1].as_i64().unwrap()).0,
+                at(asked[0].as_i64().unwrap()),
+                at(asked[1].as_i64().unwrap()),
             ),
-            None => (at(12).0, at(15).0),
+            None => (at(12), at(15)),
         };
         let range = AffectedRange {
-            derivation: NAME,
+            key_field: None,
             output_type: KIND,
             start,
             end,
         };
-        vec![range.clone(), range]
+        vec![(NAME, range.clone()), (NAME, range)]
     }
 }
 
@@ -242,6 +245,39 @@ async fn dirty_output_ranges_mark_overlapping_keys_and_their_boundaries(
             "start_boundary",
             "end_boundary"
         ])
+    );
+    // A batch can mix unrestricted lookups and touching requests for
+    // different keys. The last stretch must not extend the earlier ones.
+    let ask = |label: Option<&'static str>, start, end| {
+        (
+            NAME,
+            AffectedRange {
+                output_type: KIND,
+                key_field: label.map(|value| ("label", value)),
+                start: at(start),
+                end: at(end),
+            },
+        )
+    };
+    let found = crate::output_ranges::affected_keys(
+        &mut probe,
+        vec![
+            ask(None, 3, 3),
+            ask(Some("no_end"), 10, 13),
+            ask(Some("start_boundary"), 12, 13),
+            ask(Some("future_open"), 12, 13),
+            ask(Some("after"), 13, 36),
+        ],
+    )
+    .await
+    .unwrap();
+    let names = found
+        .into_iter()
+        .map(|(_, key)| key["label"].as_str().unwrap().to_owned())
+        .collect::<BTreeSet<_>>();
+    assert_eq!(
+        names,
+        labels(&["after", "before", "end_boundary", "no_end", "open"])
     );
 }
 
@@ -508,6 +544,7 @@ async fn rows_read(conn: &mut PgConnection) -> (f64, f64) {
     .bind(vec![KIND.to_owned()])
     .bind(vec![at(1_000).0])
     .bind(vec![at(1_025).0])
+    .bind(vec![None::<Value>])
     .persistent(false)
     .fetch_one(&mut *conn)
     .await
@@ -519,6 +556,7 @@ async fn rows_read(conn: &mut PgConnection) -> (f64, f64) {
     .bind(NAME)
     .bind(KIND)
     .bind(at(1_025).0)
+    .bind(None::<Value>)
     .persistent(false)
     .fetch_one(&mut *conn)
     .await
