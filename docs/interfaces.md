@@ -559,16 +559,22 @@ the read tool, under its existing reader role and output rules.
 A stalled or falling-behind consumer, or a stalled source, makes the verdict
 `degraded`; its first reason names the affected source or consumer. Consumer reasons
 state how far behind it is and when its progress was last observed.
-With no consumer position samples and no degraded condition the verdict is `unknown`.
-Otherwise it is `healthy`.
+Without a degraded condition, any consumer whose state is `unknown` makes the
+verdict `unknown`, and a reason names the unmeasured consumers; progress that
+was not measured is never reported as healthy. Otherwise it is `healthy`.
+Times in the report (`sampled_at`, `last_advanced`) are RFC 3339 in UTC.
+Each derivation's producer version reports `selected_version` and
+`available_version`. An excluded source appears once, as a `sources` row with
+state `excluded` and its reason. `sinexctl status` prints a readable summary;
+`--json` prints the report itself.
 
 `consumers` lists the publisher, search index and derivations with `name`,
 `position`, `behind`, `rate` (positions per second), `estimate_seconds`,
 `last_advanced` and `state`. Rates use the last 15 minutes of self-observation.
-The states are `current` when nothing remains, `catching_up` when the remaining
+The states are `current` when nothing remains (one sample suffices), `idle` for a paused or keyed derivation whose sample has no commit cursor and no dirty key (it does not affect the verdict), `catching_up` when the remaining
 positions decrease, `falling_behind` when progress advances without reducing the
 remaining work, `stalled` when at least three samples spanning five minutes
-show an unchanged position with work remaining, and `unknown` with fewer
+show an unchanged position with work remaining, and `unknown` when work remains but there are fewer
 than two usable position samples or an observation span too short to classify.
 For each derivation, `dirty_keys`, `waiting_keys` and `refused_work` give the
 counts in the latest sample at `sampled_at`, even when the derivation is paused.
@@ -660,9 +666,11 @@ samples from that same stream instance.
   only that no gap record is visible for the selection. Admission run
   timestamps remain available through `runs`.
 - Fields: `source`, `binding`, `shapes`, `version`, `event_types`, `purpose`,
-  `exclusion`, `state`, `reason`, `last_error`, `last_run`, `expectation`, `silent_after`, `every`,
-  `expires_after` and the remaining margin, `coverage`, `behind`, `rate`,
-  `refused_rate`, `shape_changed`, `days_with_data_30d`, `gaps_30d` and `last_success`.
+  `exclusion`, `state`, `reason`, `last_error`, `expectation`, `silent_after`,
+  `every`, `expires_after`, `gaps`, `drift`, `record_failures`, `events`,
+  `first`, `last_event`, `last_seen` and `failed_24h`. The remaining provider
+  margin, coverage, lag, rates, shape-change and 30-day summaries are a decided
+  target, not current fields.
 - **One source-status path** classifies sources for fill, panels, recall, status and
   alerts: recorded poll outcomes (success, unchanged, failure), cursor positions, gap
   records with their missing count, record failures and shape observations, read under

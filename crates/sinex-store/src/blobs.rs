@@ -33,6 +33,15 @@ pub enum Verified {
 }
 
 const SEGMENT: &str = "segments/current.hb";
+/// Names the database that last committed into [`SEGMENT`] and the end it
+/// committed. Written after each acknowledged commit, so it never names more
+/// than a committed database row does.
+const BINDING: &str = "segments/current.binding";
+const WRITER_LOCK: &str = "segments/current.lock";
+struct Binding {
+    database: String,
+    committed: u64,
+}
 struct PendingChunk {
     hash: Hash,
     held: Option<Located>,
@@ -40,11 +49,17 @@ struct PendingChunk {
 #[derive(Default)]
 struct State {
     writer: Option<SegmentWriter>,
+    /// Held while `writer` exists; see [`Blobs::lock_writer`].
+    writer_lock: Option<std::fs::File>,
     prepared: BTreeMap<Hash, Prepared>,
     /// Only chunk lists not yet recorded by an admission.
     unrecorded_chunk_lists: BTreeMap<Hash, Vec<PendingChunk>>,
     groups: Vec<Arc<SyncedGroup>>,
     committed_end: u64,
+    /// Whether the database has a committed-end row for [`SEGMENT`].
+    recorded: bool,
+    /// The connected database's identity, read before the first append.
+    database: Option<String>,
     initialized: bool,
     punch_incomplete: bool,
 }
@@ -363,14 +378,125 @@ impl Blobs {
             ));
         }
         if state.writer.is_none() {
-            state.writer = Some(SegmentWriter::open(
-                self.root(),
-                SEGMENT,
-                state.committed_end,
-                &[],
-                self.0.mode,
-            )?);
+            // Every Sinex writer of this segment holds this lock from before
+            // the length check until it drops the writer, so no append lands
+            // between the check and the truncation in `SegmentWriter::open`.
+            let lock = self.lock_writer()?;
+            self.refuse_foreign_tail(state)?;
+            let writer =
+                SegmentWriter::open(self.root(), SEGMENT, state.committed_end, &[], self.0.mode)?;
+            // A writer is installed only once its binding is durable.
+            self.write_binding(state)?;
+            state.writer = Some(writer);
+            state.writer_lock = Some(lock);
         }
+        Ok(())
+    }
+
+    fn lock_writer(&self) -> Result<std::fs::File> {
+        let path = self.root().join(WRITER_LOCK);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)?;
+        match file.try_lock() {
+            Ok(()) => Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) => Err(crate::Error::Invalid(format!(
+                "another writer holds {}",
+                path.display()
+            ))),
+            Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
+        }
+    }
+
+    /// Opening the writer cuts the segment back to the committed end. Allow
+    /// that only for a tail this database appended and never committed: the
+    /// binding must name this database and no end beyond the one it records.
+    fn refuse_foreign_tail(&self, state: &State) -> Result<()> {
+        let segment = self.root().join(SEGMENT);
+        let length = match std::fs::metadata(&segment) {
+            Ok(metadata) => metadata.len(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        if length <= state.committed_end {
+            return Ok(());
+        }
+        let refuse = |reason| {
+            Err(crate::Error::SegmentAhead {
+                segment: segment.clone(),
+                length,
+                committed: state.committed_end,
+                reason,
+            })
+        };
+        let Ok(binding) = self.read_binding() else {
+            return refuse("its binding cannot be read");
+        };
+        let Some(binding) = binding else {
+            return refuse(if state.recorded {
+                "no binding records which database wrote the segment"
+            } else {
+                "the database records no segment at all"
+            });
+        };
+        if state.database.as_deref() != Some(binding.database.as_str()) {
+            return refuse("the segment was last committed by a different database");
+        }
+        if binding.committed > state.committed_end {
+            return refuse(
+                "this database committed further before, so it is older than the segment",
+            );
+        }
+        Ok(())
+    }
+
+    fn read_binding(&self) -> Result<Option<Binding>> {
+        let text = match std::fs::read_to_string(self.root().join(BINDING)) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let mut database = None;
+        let mut committed = None;
+        for line in text.lines() {
+            match line.split_once(' ') {
+                Some(("database", value)) => database = Some(value.to_owned()),
+                Some(("committed", value)) => committed = value.parse().ok(),
+                _ => {}
+            }
+        }
+        match (database, committed) {
+            (Some(database), Some(committed)) => Ok(Some(Binding {
+                database,
+                committed,
+            })),
+            _ => Err(crate::Error::Invalid(format!(
+                "{} is not a segment binding",
+                self.root().join(BINDING).display()
+            ))),
+        }
+    }
+
+    /// Replace the binding with the database and end this writer now holds.
+    fn write_binding(&self, state: &State) -> Result<()> {
+        let Some(database) = &state.database else {
+            return Ok(());
+        };
+        let path = self.root().join(BINDING);
+        let partial = path.with_extension("binding.partial");
+        let mut file = std::fs::File::create(&partial)?;
+        std::io::Write::write_all(
+            &mut file,
+            format!("database {database}\ncommitted {}\n", state.committed_end).as_bytes(),
+        )?;
+        file.sync_all()?;
+        std::fs::rename(&partial, &path)?;
+        std::fs::File::open(path.parent().expect("binding parent"))?.sync_all()?;
         Ok(())
     }
 
