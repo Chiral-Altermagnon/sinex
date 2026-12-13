@@ -3,21 +3,24 @@
 use super::*;
 use crate::Result;
 use sinex_model::event_types::signal::RuleWritten;
+use sinex_store::query::signals::SignalAnswer;
 use sinex_store::signals::{Checkpoint, Evidence, Inputs};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Adopt the current authored rules and observe each one's complete answer at
-/// `at`, read in the snapshot `conn` holds at commit position `seq`.
+/// Observe the authored rules in the snapshot at `seq`. A timer alone selects
+/// only the rules due. The returned deadlines replace those of the selected rules.
 pub(super) async fn evaluate(
-    api: &Api,
+    host: &Host<'_>,
     conn: &mut sqlx::PgConnection,
     state: &mut Checkpoint,
     at: Timestamp,
     seq: i64,
     read: sinex_store::ReadMark,
-    calendar: &::signals::DayCalendar,
-) -> Result<()> {
+    subset: Option<&BTreeSet<String>>,
+) -> Result<BTreeMap<String, i64>> {
+    let (api, calendar) = (host.api, host.calendar);
     let now = millis(at)?;
+    let mut deadlines = BTreeMap::new();
     sinex_store::query::set_grants(conn, "guarded").await?;
     let records = sinex_store::signals::rule_rows(conn, RuleWritten::EVENT_TYPE, seq).await?;
     let mut active = BTreeMap::new();
@@ -39,7 +42,7 @@ pub(super) async fn evaluate(
     let removed: Vec<_> = state
         .rules
         .iter()
-        .filter(|(id, _)| !wanted.contains(*id))
+        .filter(|(id, _)| subset.is_none_or(|ids| ids.contains(*id)) && !wanted.contains(*id))
         .map(|(id, rule)| (id.clone(), rule.active.version.clone()))
         .collect();
     for (id, version) in removed {
@@ -49,6 +52,9 @@ pub(super) async fn evaluate(
     for (_, (event, written)) in active {
         let rule = written.active;
         let key = rule.version.id.clone();
+        if subset.is_some_and(|ids| !ids.contains(&key)) {
+            continue;
+        }
         match state.rules.get_mut(&key) {
             // A replayed rule keeps its revision under a new reading.
             Some(prior) if prior.active.version == rule.version => prior.event = event,
@@ -97,16 +103,27 @@ pub(super) async fn evaluate(
             }
         }
         sinex_store::query::set_grants(conn, &granted.join(",")).await?;
-        // An unreadable or failing query leaves the rule incomplete: it never
-        // fires and never reports a change until it reads completely again.
         let answer = if readable {
-            match query(conn, &rule.rule.query, &api.context_at(at)?, seq).await {
-                Ok(answer) => Some(answer).filter(|answer| answer.complete),
-                Err(reason) => {
-                    eprintln!("sinexd: signals: rule {}: {reason}", rule.rule.name);
-                    None
-                }
+            rule_query(conn, &rule.rule, &api.context_at(at)?, seq).await?
+        } else {
+            None
+        };
+        if rule.rule.enabled
+            && let Some(next) = answer.as_ref().and_then(|answer| answer.next_change)
+        {
+            deadlines.insert(key.clone(), deadline_millis(next)?);
+        }
+        // A historical answer can contain multiple readings of the same
+        // occurrence. Check the whole delivery basis before observing any
+        // rows. Filtering individual rows would invent a different answer.
+        let answer = if let Some(answer) = answer.filter(|answer| answer.incomplete.is_none()) {
+            let mut parents = vec![event.0];
+            for row in &answer.rows {
+                parents.extend(row.parents.iter().map(|id| id.0));
             }
+            parents.sort_unstable();
+            parents.dedup();
+            read.holds(conn, &parents).await?.then_some(answer)
         } else {
             None
         };
@@ -136,25 +153,26 @@ pub(super) async fn evaluate(
                     // occurrences apart; a reread clock is not a new fact.
                     period: "native".into(),
                 };
-                let old = state.evaluator.observed_row(&rule.version, &occurrence);
-                let start = row
-                    .start
-                    .map(millis)
-                    .transpose()?
-                    .or_else(|| old.map(|row| row.start))
-                    .unwrap_or(now);
                 let observed = row
                     .observed
                     .map(millis)
                     .transpose()?
-                    .or_else(|| old.map(|row| row.observed))
+                    .or_else(|| {
+                        state
+                            .evaluator
+                            .observed_row(&rule.version, &occurrence)
+                            .map(|row| row.observed)
+                    })
                     .unwrap_or(now)
                     .min(now);
                 rows.push(::signals::Row {
                     occurrence,
                     reference: row.reference.unwrap_or_else(|| rule_reference.clone()),
                     observed,
-                    start,
+                    // The query carries the cited reading's time even when
+                    // projected out. A prior checkpoint may contain an
+                    // evaluation time in place of an unknown start.
+                    start: row.start.map(millis).transpose()?,
                     end: row.end.map(millis).transpose()?,
                     origin: ::signals::Origin::Source,
                     evidence: serde_json::to_value(Evidence {
@@ -175,7 +193,60 @@ pub(super) async fn evaluate(
             value,
         })?;
     }
-    Ok(())
+    Ok(deadlines)
+}
+
+/// SQLx nests this transaction as a savepoint in the step's read snapshot.
+/// Roll back after a failed answer before reading another rule. Connection,
+/// transaction and unexpected store failures escape.
+async fn rule_query(
+    conn: &mut sqlx::PgConnection,
+    rule: &::signals::Rule,
+    ctx: &sinex_query::Context,
+    seq: i64,
+) -> Result<Option<SignalAnswer>> {
+    use sinex_store::Error as StoreError;
+
+    let mut savepoint = conn.begin().await?;
+    match sinex_store::query::signals::evaluate(&mut savepoint, &rule.query, ctx, seq, SOURCE).await
+    {
+        Ok(answer) => {
+            savepoint.commit().await?;
+            Ok(Some(answer))
+        }
+        Err(error) => {
+            savepoint.rollback().await?;
+            let reason = match &error {
+                StoreError::Query(_)
+                | StoreError::Invalid(_)
+                | StoreError::InvalidCitation(_)
+                | StoreError::NotFound(_) => error.to_string(),
+                StoreError::Database(sqlx::Error::Database(db)) => {
+                    // PostgreSQL data exceptions can quote private inputs.
+                    let Some(code) = db.code().filter(|code| code.starts_with("22")) else {
+                        return Err(error.into());
+                    };
+                    format!("query data exception (SQLSTATE {code})")
+                }
+                StoreError::Database(sqlx::Error::ColumnDecode { index, source })
+                    if index == "0"
+                        && source
+                            .downcast_ref::<serde_json::Error>()
+                            .is_some_and(|json| {
+                                json.is_syntax()
+                                    && json.to_string().starts_with("number out of range at line ")
+                            }) =>
+                {
+                    // The JSONB result can hold numbers beyond serde_json's range.
+                    // serde_json exposes this syntax error only through its message.
+                    return Ok(None);
+                }
+                _ => return Err(error.into()),
+            };
+            eprintln!("sinexd: signals: rule {}: {reason}", rule.name);
+            Ok(None)
+        }
+    }
 }
 
 /// The citation of a rule by its source record key, for rows that name no

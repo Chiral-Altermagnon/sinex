@@ -1077,6 +1077,37 @@ impl Compiler<'_> {
             return Vec::new();
         };
         let mut out = Vec::new();
+        if let Some(source) = self.signal_source {
+            let condition = |sql: &str| SqlFragment::text(Self::template(cols, sql));
+            match table {
+                Table::Events | Table::Archive | Table::Drift => {
+                    // Only notifications need a private lookup. Filter before
+                    // grouping, ranking or taking a limited set of partners.
+                    let notifications = crate::query::signals::DELIVERY_NOTIFICATIONS;
+                    let mut filter = condition(
+                        "{t}.event_type NOT LIKE 'signal.%' AND CASE WHEN {t}.event_type = ",
+                    );
+                    filter.param(source.notification).push(Self::template(
+                        cols,
+                        &format!(
+                            " THEN NOT EXISTS ({notifications} AND n.id = {{t}}.id) ELSE true END"
+                        ),
+                    ));
+                    out.push(filter);
+                }
+                Table::Runs | Table::Materials | Table::Sources => {
+                    let (field, value) = match table {
+                        Table::Materials => ("{t}.parser", source.parser),
+                        Table::Runs => ("{t}.name", source.parser),
+                        _ => ("{t}.name", source.name),
+                    };
+                    let mut filter = condition(field);
+                    filter.push(" <> ").param(value);
+                    out.push(filter);
+                }
+                Table::Operations | Table::Failures | Table::Gaps => {}
+            }
+        }
         match table {
             Table::Events | Table::Drift | Table::Gaps => {
                 let mut f = SqlFragment::text(Self::template(cols, "{t}.commit_seq <= "));

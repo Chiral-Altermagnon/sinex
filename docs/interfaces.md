@@ -712,10 +712,25 @@ its conformance cases run in Sinex. What Sinex supplies:
 - its catalog for rule queries;
 - `value` targets (a file or a loopback URL) and `action` commands, named in
   configuration;
-- occurrences keyed by citation (record coordinates, source record key or derived key,
-  never the reading), so replay and re-import never fire a rule again;
+- occurrence identity from the logical row, independent of its displayed fields;
 - the attention inputs: presence, focus with the window-to-session join, deep work and
   breakpoints from the [higher layer](higher-layer.md).
+
+On creation or enablement, a watch validates its query with the author's
+durable grants. A temporary unlock never transfers to a watch. Registration
+checks the query and its references without reading a result population.
+A watch waits for the projections its query needs to cover the requested
+position. A lagging projection leaves the answer incomplete. A projection
+commit can finish that evaluation even when no new event arrives.
+
+An event subject uses its source key or record coordinates, including the
+event kind. A historical derived event with neither can identify only its own
+reading. A pair join uses the ordered subjects of both sides, recursively.
+A temporal predicate keeps the outer subject. Both forms cite the contributing
+readings, so replacing a reading of the same subject can update the evidence
+without firing the rule again. A match becomes observable when its last
+contributing reading arrives. The outer reading supplies the start and end.
+An unknown start stays unknown.
 
 ### Rules, deliveries and acts
 
@@ -869,8 +884,7 @@ before it can be sent.
   its query uses. A projection advancing can wake it even when there is no new
   writer commit. Search is also a dependency when projected text appears in a
   follow result. A captured batch keeps the same lower-exclusive and
-  upper-inclusive positions across its pages. The current follow path waits for
-  search, but standing watches can advance before indexing catches up.
+  upper-inclusive positions across its pages.
 - Each message carries its commit position as the SSE `id`. A reconnect with
   `Last-Event-ID` receives everything after it, read from PostgreSQL, including
   lifecycle changes (archive, restore, replay, tombstone) that affect matching rows. A position whose history is unavailable refuses with a named

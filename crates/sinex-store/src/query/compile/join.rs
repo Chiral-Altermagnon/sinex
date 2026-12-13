@@ -21,17 +21,18 @@ pub(super) struct Joined {
 impl Compiler<'_> {
     fn inner_compiler(&self, query: &Plan) -> Result<Compiler<'_>> {
         for stage in &query.stages {
-            if let Stage::AsOf(context) = stage {
-                if !matches!(context,sinex_query::AsOf::Seq(position) if *position == self.seq) {
-                    return Err(invalid(
-                        "an inner query's as of context must resolve to the outer read position",
-                    ));
-                }
+            if let Stage::AsOf(context) = stage
+                && !matches!(context, sinex_query::AsOf::Seq(position) if *position == self.seq)
+            {
+                return Err(invalid(
+                    "an inner query's as of context must resolve to the outer read position",
+                ));
             }
         }
         let mut compiler = Compiler::new(self.ctx, self.seq);
         compiler.at_head = self.at_head;
         compiler.source_history = self.source_history || query.has_as_of();
+        compiler.signal_source = self.signal_source;
         compiler.calendar = self.calendar.clone();
         Ok(compiler)
     }
@@ -368,7 +369,7 @@ impl Compiler<'_> {
             let mut candidates = SqlFragment::text(format!("SELECT {i}.*, "));
             candidates
                 .append(distance.clone())
-                .push(format!(" AS \"_distance\", false AS \"_coarse\" FROM ("))
+                .push(" AS \"_distance\", false AS \"_coarse\" FROM (")
                 .append(relation)
                 .push(format!(") {i}"));
             relation = candidates;

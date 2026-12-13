@@ -1,44 +1,87 @@
 //! Standing queries use the query binder and compiler and keep its complete order.
 use super::*;
-use sinex_model::{Class, EventId};
+use compile::identity::Identity;
+use sinex_model::{Class, EventId, Timestamp};
+use std::collections::HashMap;
 
 #[derive(Clone, Debug)]
 pub struct SignalRow {
-    /// Compiler identity for groups and metadata, record coordinates or key for events.
+    /// Logical subject, independent of the readings currently used as evidence.
     pub identity: String,
     pub reference: Option<String>,
     pub event: Option<EventId>,
     /// Private contributors of this row, independent of the displayed fields.
     pub parents: Vec<EventId>,
-    pub observed: Option<sinex_model::Timestamp>,
-    pub start: Option<sinex_model::Timestamp>,
-    pub end: Option<sinex_model::Timestamp>,
+    /// When the last contributing reading was made, including for a group.
+    pub observed: Option<Timestamp>,
+    pub start: Option<Timestamp>,
+    pub end: Option<Timestamp>,
     pub result: Json,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Incomplete {
+    Projection,
+    Sealed,
+}
+
 #[derive(Clone, Debug)]
 pub struct SignalAnswer {
     pub rows: Vec<SignalRow>,
     pub class: Class,
-    pub complete: bool,
-    pub reason: Option<String>,
-    pub live: bool,
-    pub read_as: i64,
+    pub incomplete: Option<Incomplete>,
+    /// Next source-health transition that can change this answer without a commit.
+    pub next_change: Option<Timestamp>,
 }
 
-/// The caller supplies one repeatable read snapshot and the rule's current
-/// grants. No page boundary or presentation field determines occurrence identity.
-pub async fn standing_query(
+/// The deliverer's registered producer and the kind that can echo a delivery.
+/// These names belong to the host catalog, outside the store.
+#[derive(Clone, Copy)]
+pub struct SignalSource {
+    pub name: &'static str,
+    pub parser: &'static str,
+    pub notification: &'static str,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Purpose {
+    Author,
+    Evaluate(i64),
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Scope {
+    pub(super) source: SignalSource,
+    pub(super) head: i64,
+    pub(super) purpose: Purpose,
+}
+
+struct Standing {
+    bound: Plan,
+    ctx: Context,
+    seq: i64,
+    scope: Scope,
+    dependencies: ReadDependencies,
+    live: bool,
+}
+
+async fn bind(
     conn: &mut PgConnection,
     text: &str,
     ctx: &Context,
-    seq: i64,
-    own_source: &str,
-) -> Result<SignalAnswer> {
+    source: SignalSource,
+    purpose: Purpose,
+) -> Result<Standing> {
     let mut ctx = ctx.clone();
     ctx.catalog = Some(catalog(conn, None).await?);
     let input = sinex_query::template::parse(text, &ctx)?;
-    let mut bound = saved::resolve(conn, input).await?.bind(&ctx)?;
-    let mut seq = seq;
+    let bound = saved::resolve(conn, input).await?.bind(&ctx)?;
+    let head = current_seq(conn).await?;
+    let position = match purpose {
+        Purpose::Author => head,
+        Purpose::Evaluate(position) => position,
+    };
+    let mut seq = position;
     for stage in &bound.stages {
         match stage {
             Stage::AsOf(AsOf::Seq(position)) => seq = *position,
@@ -46,64 +89,77 @@ pub async fn standing_query(
             _ => {}
         }
     }
-    let head = current_seq(conn).await?;
-    if seq < 0 || seq > head {
+    if !(0..=head).contains(&position) || !(0..=head).contains(&seq) {
         return Err(Error::Invalid(
             "signal query position is outside the archive".into(),
         ));
     }
-    validate_references(conn, &bound.read_dependencies(seq == head), seq).await?;
+    if seq > position {
+        return Err(Error::Invalid(
+            "signal query history exceeds the evaluation position".into(),
+        ));
+    }
+    let dependencies = bound.read_dependencies(seq == head);
+    validate_references(conn, &dependencies, seq).await?;
     let live = bound
         .source
         .alias()
         .is_some_and(|alias| matches!(alias.name, "now" | "intervals"));
-    if matches!(
-        bound.source,
-        Source::Recall { .. } | Source::RecallLast { .. } | Source::RecallMark { .. }
-    ) {
-        let selection = recall::select(conn, &bound.source, &ctx, seq).await?;
-        bound.source = Source::Table {
-            table: Table::Events,
-            alias: None,
-        };
-        bound.filter = Some(match bound.filter.take() {
-            Some(filter) => Expr::And(vec![selection.filter(), filter]),
-            None => selection.filter(),
-        });
+    Ok(Standing {
+        bound,
+        ctx,
+        seq,
+        scope: Scope {
+            source,
+            head,
+            purpose,
+        },
+        dependencies,
+        live,
+    })
+}
+
+/// Check the authored query under the caller's grants and return whether
+/// occurrences carry live intervals. Projection progress and row values
+/// are only meaningful at evaluation time.
+pub async fn validate_standing(
+    conn: &mut PgConnection,
+    text: &str,
+    ctx: &Context,
+    own_source: SignalSource,
+) -> Result<bool> {
+    let mut query = bind(conn, text, ctx, own_source, Purpose::Author).await?;
+    if let Source::Walk { reference, .. } = &query.bound.source {
+        // Walks have no transforms, so registration always resolves at head.
+        walk::resolve(conn, reference).await?;
+    } else {
+        let sql = query.statement(conn).await?;
+        check_sql(conn, sql).await?;
     }
-    exclude_signals(&mut bound, own_source);
-    let grouped = bound
-        .stages
-        .iter()
-        .any(|stage| matches!(stage, Stage::Group(_)));
-    let event_rows = bound.source.table().is_events() && !grouped;
-    let values: Vec<Json> = match &bound.source {
-        Source::Walk { walk, reference } => walk::walk_at(conn, *walk, reference, seq, head)
-            .await?
-            .into_iter()
-            // Walks bypass the SQL compiler and its source filters.
-            .filter(|row| {
-                !row["event_type"]
-                    .as_str()
-                    .is_some_and(|kind| kind.starts_with("signal."))
-                    && row["payload"]["extra"].get("signal_origin").is_none()
-            })
-            .map(|row| serde_json::json!({"identity":row["id"],"parents":[row["id"]],"row":row}))
-            .collect(),
-        _ => {
-            let (sql, params) = {
-                let compiled = super::compile_query(conn, &ctx, seq, &bound).await?;
-                let select = format!(
-                    "SELECT jsonb_build_object('identity',q.\"_row_identity\",'parents',q.\"_parents\",'row',{})",
-                    compiled.json_object()
-                );
-                compiled.project(select).render()
-            };
-            sql::bind_scalar(sqlx::query_scalar(&sql), params)
-                .fetch_all(&mut *conn)
-                .await?
-        }
-    };
+    Ok(query.live)
+}
+
+/// PostgreSQL checks the projected statement with its real parameter types
+/// and permissions, without pulling a row from the underlying relation.
+pub(super) async fn check_sql(conn: &mut PgConnection, mut query: SqlFragment) -> Result<()> {
+    let (sql, params) = query.push(" LIMIT 0").render();
+    sql::bind_scalar(sqlx::query_scalar::<_, Json>(&sql), params)
+        .fetch_optional(conn)
+        .await?;
+    Ok(())
+}
+
+/// The caller supplies one repeatable read snapshot and the rule's current
+/// grants. Explicit history can select an earlier cut, never a later one.
+/// No page boundary or presentation field determines occurrence identity.
+pub async fn evaluate(
+    conn: &mut PgConnection,
+    text: &str,
+    ctx: &Context,
+    position: i64,
+    own_source: SignalSource,
+) -> Result<SignalAnswer> {
+    let mut query = bind(conn, text, ctx, own_source, Purpose::Evaluate(position)).await?;
     let grants = current_grants(conn).await?;
     let mut class = if grants.split(',').any(|grant| grant == "sealed") {
         Class::Sealed
@@ -112,149 +168,238 @@ pub async fn standing_query(
     } else {
         Class::Open
     };
-    let secret = crate::store_secret::key(conn).await?;
-    let identity_key = blake3::derive_key("sinex.owner_protocol.signal_occurrence.v1", &secret);
-    let mut rows = Vec::with_capacity(values.len());
-    for mut value in values {
-        let identity = value["identity"]
-            .as_str()
-            .ok_or_else(|| Error::Invalid("signal query lost its row identity".into()))?
-            .to_owned();
-        let mut row = SignalRow {
-            identity,
-            reference: None,
-            event: None,
-            parents: serde_json::from_value(value["parents"].take())
-                .map_err(|error| Error::Invalid(format!("signal row lineage: {error}")))?,
-            observed: None,
-            start: None,
-            end: None,
-            result: value["row"].take(),
-        };
-        if event_rows {
-            let id: uuid::Uuid = row
-                .identity
-                .parse()
-                .map_err(|_| Error::Invalid("signal event row has no reading identity".into()))?;
-            let details=sqlx::query!(r#"SELECT jsonb_build_object('material',original.material_id,'record_offset',original.record_offset,'output',original.output_index,'source',original.source,'kind',original.event_type,'key',original.equivalence_key,'observed',visible.ts_coided,'start',visible.ts_orig,'payload',visible.payload) AS "details!",visible.class::text AS "class!" FROM core.visible_events visible JOIN core.events original ON original.id=visible.id WHERE visible.id=$1"#,id).fetch_optional(&mut *conn).await?;
-            let Some(details) = details else {
-                return Err(Error::Invalid(
-                    "signal query reading became unavailable".into(),
-                ));
-            };
-            let stored_class = details.class;
-            let details = details.details;
-            class = class.max(
-                serde_json::from_value(serde_json::json!(stored_class))
-                    .map_err(|error| Error::Invalid(error.to_string()))?,
-            );
-            row.event = Some(EventId(id));
-            let natural_key = if let Some(key) = details["key"].as_str() {
-                serde_json::json!(["key", details["source"], details["kind"], key])
-            } else if details["material"].is_string() {
-                serde_json::json!([
-                    "record",
-                    details["material"],
-                    details["record_offset"],
-                    details["output"]
-                ])
-            } else {
-                // Historical keyless derived rows have no invented natural key.
-                serde_json::json!(["native_event", id])
-            };
-            row.identity = format!(
-                "native:{}",
-                blake3::keyed_hash(
-                    &identity_key,
-                    &serde_json::to_vec(&natural_key)
-                        .map_err(|error| Error::Invalid(error.to_string()))?
-                )
-            );
-            // The immutable interpretation cited at match time survives replay.
-            row.reference = Some(format!("sinex:ev/{id}"));
-            row.observed = serde_json::from_value(details["observed"].clone()).ok();
-            row.start = serde_json::from_value(details["start"].clone()).ok();
-            if live {
-                for field in ["ended_at", "fenced_at", "end", "observed_until"] {
-                    if let Ok(end) = serde_json::from_value(details["payload"][field].clone()) {
-                        row.end = Some(end);
-                        break;
-                    }
-                }
-                if let Ok(start) = serde_json::from_value(details["payload"]["started_at"].clone())
-                {
-                    row.start = Some(start);
-                }
-            }
-        }
-        rows.push(row);
+    if !projections_ready(conn, &query.dependencies, query.seq).await? {
+        return Ok(SignalAnswer {
+            rows: Vec::new(),
+            class,
+            incomplete: Some(Incomplete::Projection),
+            next_change: None,
+        });
     }
-    let complete = class != Class::Sealed;
+    require_projected_references(conn, &query.dependencies).await?;
+    let selected = select_rows(conn, &mut query).await?;
+    let shape = Identity::of(&query.bound);
+    let secret = crate::store_secret::key(conn).await?;
+    let key = blake3::derive_key("sinex.owner_protocol.signal_occurrence.v1", &secret);
+    let readings = load_readings(conn, &selected, &key, query.live, &mut class).await?;
+    let mut rows = Vec::with_capacity(selected.len());
+    for row in selected {
+        // A late partner can complete an old match. Only the outer event
+        // supplies its citation and effective interval.
+        let outer = row.event.map(|id| reading(&readings, id)).transpose()?;
+        rows.push(SignalRow {
+            identity: occurrence(&shape, &row.identity, &readings, &key)?,
+            reference: row.event.map(|id| format!("sinex:ev/{id}")),
+            event: row.event,
+            observed: row.parents.iter().filter_map(EventId::ts_coided).max(),
+            parents: row.parents,
+            start: outer.and_then(|r| r.start),
+            end: outer.and_then(|r| r.end),
+            result: row.result,
+        });
+    }
+    let incomplete = (class == Class::Sealed).then_some(Incomplete::Sealed);
+    // A source currently filtered out can enter the answer at a health boundary.
+    let next_change = if incomplete.is_none() && query.dependencies.coverage_version {
+        source_views::next_change(conn, query.ctx.now).await?
+    } else {
+        None
+    };
     Ok(SignalAnswer {
         rows,
         class,
-        complete,
-        reason: (!complete).then(|| "sealed_query_requires_available_plaintext".into()),
-        live,
-        read_as: seq,
+        incomplete,
+        next_change,
     })
 }
 
-/// Both sides of a match can contribute readings to the result. Exclude
-/// the deliverer's own observations before filtering or grouping either side.
-fn exclude_signals(bound: &mut Plan, own_source: &str) {
-    let mut plans = vec![bound];
-    while let Some(plan) = plans.pop() {
-        exclude_source(plan, own_source);
-        let mut predicates: Vec<_> = plan.filter.iter_mut().collect();
-        for stage in &mut plan.stages {
-            match stage {
-                Stage::Join(join) => plans.push(&mut join.inner),
-                Stage::Where(filter) => predicates.push(filter),
+#[derive(Deserialize)]
+struct Selected {
+    identity: String,
+    event: Option<EventId>,
+    parents: Vec<EventId>,
+    result: Json,
+}
+
+// Only the identity test reads the original notification. The compiler and
+// provenance walks still obtain all displayed values from core.visible_events.
+pub(super) const DELIVERY_NOTIFICATIONS: &str = "SELECT n.id FROM core.events n
+    WHERE n.payload #>> '{extra,signal_origin}' IS NOT NULL";
+
+async fn select_rows(conn: &mut PgConnection, query: &mut Standing) -> Result<Vec<Selected>> {
+    if let Source::Walk { walk, reference } = &query.bound.source {
+        // Walk nodes have fixed event metadata but a grant-masked payload.
+        let mut rows = Vec::new();
+        let mut notifications = Vec::new();
+        for result in walk::walk_at(conn, *walk, reference, query.seq, query.scope.head).await? {
+            let id: EventId = serde_json::from_value(result["id"].clone())
+                .map_err(|_| Error::Invalid("signal walk lost its reading identity".into()))?;
+            match result["event_type"].as_str() {
+                Some(kind) if kind.starts_with("signal.") => continue,
+                Some(kind) if kind == query.scope.source.notification => notifications.push(id.0),
                 _ => {}
             }
+            rows.push(Selected {
+                identity: id.to_string(),
+                event: Some(id),
+                parents: vec![id],
+                result,
+            });
         }
-        while let Some(predicate) = predicates.pop() {
-            match predicate {
-                Expr::Order(join) => plans.push(&mut join.inner),
-                Expr::And(items) | Expr::Or(items) => predicates.extend(items),
-                Expr::Not(inner) => predicates.push(inner),
-                _ => {}
-            }
+        if !notifications.is_empty() {
+            let sql = format!("{DELIVERY_NOTIFICATIONS} AND n.id = ANY($1)");
+            let excluded: std::collections::HashSet<_> = sqlx::query_scalar::<_, uuid::Uuid>(&sql)
+                .bind(&notifications)
+                .fetch_all(conn)
+                .await?
+                .into_iter()
+                .collect();
+            rows.retain(|row| row.event.is_none_or(|id| !excluded.contains(&id.0)));
         }
+        return Ok(rows);
+    }
+    let (sql, params) = query.statement(conn).await?.render();
+    let rows = sql::bind_scalar(
+        sqlx::query_scalar::<_, sqlx::types::Json<Selected>>(&sql),
+        params,
+    )
+    .fetch_all(conn)
+    .await?;
+    Ok(rows.into_iter().map(|row| row.0).collect())
+}
+
+impl Standing {
+    async fn statement(&mut self, conn: &mut PgConnection) -> Result<SqlFragment> {
+        let (bound, ctx, seq, scope) = (&mut self.bound, &self.ctx, self.seq, self.scope);
+        recall::standing_events(conn, bound, ctx, seq, scope).await?;
+        let compiled = compile::calendar::compile_standing(conn, ctx, seq, bound, scope).await?;
+        let select = format!(
+            r#"SELECT jsonb_build_object('identity', q."_row_identity", 'event', q."_event_id",
+            'parents', q."_parents", 'result', {})"#,
+            compiled.json_object()
+        );
+        Ok(compiled.project(select))
     }
 }
 
-fn exclude_source(bound: &mut Plan, own_source: &str) {
-    use sinex_query::Op;
-    let table = bound.source.table();
-    let exclude = |field: &str, op, value: &str| {
-        Expr::Not(Box::new(Expr::Compare {
-            lhs: Operand::Field(FieldRef::Field(
-                table.field(field).expect("declared signal filter field"),
-            )),
-            op,
-            rhs: sinex_query::Value::Text(value.into()),
-        }))
-    };
-    let filter = match table {
-        table if table.is_events() => {
-            let product_delivery = Expr::Exists(Operand::Field(FieldRef::Payload {
-                path: vec!["extra".into(), "signal_origin".into()],
-                ty: sinex_query::tables::FieldType::Json,
-            }));
-            Expr::And(vec![
-                exclude("event_type", Op::Prefix, "signal."),
-                Expr::Not(Box::new(product_delivery)),
-            ])
+struct Reading {
+    identity: String,
+    start: Option<Timestamp>,
+    end: Option<Timestamp>,
+}
+
+/// Original keys identify a fact even when grants mask the displayed key.
+/// Only a keyed digest leaves this read. Payload times require visibility.
+async fn load_readings(
+    conn: &mut PgConnection,
+    selected: &[Selected],
+    key: &[u8; 32],
+    live: bool,
+    class: &mut Class,
+) -> Result<HashMap<EventId, Reading>> {
+    let mut ids: Vec<_> = selected
+        .iter()
+        .flat_map(|row| row.parents.iter().map(|id| id.0))
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    let mut readings = HashMap::with_capacity(ids.len());
+    for batch in ids.chunks(1024) {
+        let details = sqlx::query!(
+            r#"SELECT id, class, ts_orig, source, event_type,
+                 equivalence_key, material_id, record_offset, output_index,
+                 CASE WHEN $2 AND core.class_visible(class) THEN
+                   jsonb_build_object('started_at', payload->'started_at', 'ended_at', payload->'ended_at',
+                     'fenced_at', payload->'fenced_at', 'end', payload->'end', 'observed_until', payload->'observed_until')
+                 END AS "times?"
+               FROM core.events WHERE id = ANY($1::uuid[])"#,
+            batch,
+            live,
+        )
+        .fetch_all(&mut *conn)
+        .await?;
+        if details.len() != batch.len() {
+            return Err(Error::Invalid(
+                "signal query reading became unavailable".into(),
+            ));
         }
-        Table::Runs => exclude("producer", Op::Eq, "signals"),
-        Table::Materials => exclude("parser", Op::Eq, "signals"),
-        Table::Sources => exclude("source", Op::Eq, own_source),
-        _ => return,
-    };
-    bound.filter = Some(match bound.filter.take() {
-        Some(prior) => Expr::And(vec![prior, filter]),
-        None => filter,
-    });
+        for detail in details {
+            *class = (*class).max(crate::privacy::parse_class(&detail.class)?);
+            let identity = if let Some(record_key) = detail.equivalence_key {
+                digest(key, &("key", detail.source, detail.event_type, record_key))?
+            } else if let (Some(material), Some(offset)) =
+                (detail.material_id, detail.record_offset)
+            {
+                digest(
+                    key,
+                    &(
+                        "record",
+                        material,
+                        offset,
+                        detail.event_type,
+                        detail.output_index,
+                    ),
+                )?
+            } else {
+                // A historical keyless derived result identifies only its reading.
+                digest(key, &("native_event", detail.id))?
+            };
+            let time =
+                |field: &str| Timestamp::deserialize(detail.times.as_ref()?.get(field)?).ok();
+            readings.insert(
+                EventId(detail.id),
+                Reading {
+                    identity,
+                    start: time("started_at").or_else(|| detail.ts_orig.map(Timestamp)),
+                    end: ["ended_at", "fenced_at", "end", "observed_until"]
+                        .into_iter()
+                        .find_map(time),
+                },
+            );
+        }
+    }
+    Ok(readings)
+}
+
+fn reading(readings: &HashMap<EventId, Reading>, id: EventId) -> Result<&Reading> {
+    readings
+        .get(&id)
+        .ok_or_else(|| Error::Invalid("signal event is missing from its lineage".into()))
+}
+
+fn digest(key: &[u8; 32], subject: &impl Serialize) -> Result<String> {
+    let bytes = serde_json::to_vec(subject).map_err(|error| Error::Invalid(error.to_string()))?;
+    Ok(format!("native:{}", blake3::keyed_hash(key, &bytes)))
+}
+
+fn occurrence(
+    shape: &Identity,
+    identity: &str,
+    readings: &HashMap<EventId, Reading>,
+    key: &[u8; 32],
+) -> Result<String> {
+    match shape {
+        Identity::Text | Identity::Group => Ok(identity.to_owned()),
+        Identity::Event => {
+            let id = identity
+                .parse()
+                .map_err(|_| Error::Invalid("invalid signal event identity".into()))?;
+            Ok(reading(readings, EventId(id))?.identity.clone())
+        }
+        Identity::Pair(left, right) => {
+            // Each nested pair is itself a string. Metadata IDs can also be
+            // integers. Never infer the shape from a value or the parent set.
+            let parts: [Json; 2] = serde_json::from_str(identity)
+                .map_err(|_| Error::Invalid("invalid signal pair identity".into()))?;
+            let part = |shape: &Identity, value: &Json| match value {
+                Json::String(text) => occurrence(shape, text, readings, key),
+                Json::Number(number) if matches!(shape, Identity::Text) => Ok(number.to_string()),
+                _ => Err(Error::Invalid("invalid signal pair component".into())),
+            };
+            digest(
+                key,
+                &("pair", part(left, &parts[0])?, part(right, &parts[1])?),
+            )
+        }
+    }
 }
