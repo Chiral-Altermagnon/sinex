@@ -951,8 +951,46 @@ async fn an_older_database_never_truncates_a_segment_committed_further(
     refused_without_change(&mut conn, root.path()).await;
 }
 
+/// Each acknowledged commit moves the owner record's end to the committed
+/// end; a record left at an earlier end by a lost overwrite still lets the
+/// same database cut its own uncommitted tail.
 #[devkit::test]
-async fn a_segment_bound_to_another_database_is_not_truncated(db: devkit::pg::TestDatabase) {
+async fn the_owner_record_follows_commits_and_an_earlier_end_still_recovers(
+    db: devkit::pg::TestDatabase,
+) {
+    use sqlx::Connection;
+    let mut conn = sqlx::PgConnection::connect(&db.url(None)).await.unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let (path, first_end) = two_commits(&mut conn, root.path()).await;
+    let committed = |text: &str| -> u64 {
+        text.lines()
+            .find_map(|line| line.strip_prefix("committed "))
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+    let owner = root.path().join(OWNER);
+    let text = std::fs::read_to_string(&owner).unwrap();
+    let end = std::fs::metadata(&path).unwrap().len();
+    assert_eq!(committed(&text), end);
+
+    let blobs = Blobs::open(root.path()).unwrap();
+    blobs.recover(&mut conn).await.unwrap();
+    let tail = blobs.put(b"appended, never committed").unwrap();
+    let mut tx = conn.begin().await.unwrap();
+    drop(blobs.commit_extents(&mut tx, &[tail]).await.unwrap());
+    tx.rollback().await.unwrap();
+    drop(blobs);
+    let stale = text.replace(&format!("{end:020}"), &format!("{first_end:020}"));
+    assert_ne!(stale, text);
+    std::fs::write(&owner, &stale).unwrap();
+    let reopened = Blobs::open(root.path()).unwrap();
+    reopened.recover(&mut conn).await.unwrap();
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), end);
+}
+
+#[devkit::test]
+async fn a_segment_owned_by_another_database_is_not_truncated(db: devkit::pg::TestDatabase) {
     use sqlx::Connection;
     let mut conn = sqlx::PgConnection::connect(&db.url(None)).await.unwrap();
     let root = tempfile::tempdir().unwrap();
@@ -964,16 +1002,16 @@ async fn a_segment_bound_to_another_database_is_not_truncated(db: devkit::pg::Te
     drop(blobs.commit_extents(&mut tx, &[tail]).await.unwrap());
     tx.rollback().await.unwrap();
     drop(blobs);
-    let binding = root.path().join(BINDING);
-    let text = std::fs::read_to_string(&binding).unwrap();
+    let owner = root.path().join(OWNER);
+    let text = std::fs::read_to_string(&owner).unwrap();
     let committed = text
         .lines()
         .find(|line| line.starts_with("committed"))
         .unwrap();
-    std::fs::write(&binding, format!("database 1/1\n{committed}\n")).unwrap();
+    std::fs::write(&owner, format!("database 1/1\n{committed}\n")).unwrap();
     refused_without_change(&mut conn, root.path()).await;
-    // The same tail bound to this database is an interrupted append.
-    std::fs::write(&binding, text).unwrap();
+    // The same tail owned by this database is an interrupted append.
+    std::fs::write(&owner, text).unwrap();
     let reopened = Blobs::open(root.path()).unwrap();
     reopened.recover(&mut conn).await.unwrap();
     let boundary: i64 = sqlx::query_scalar("SELECT committed_end FROM core.blob_segments")

@@ -34,11 +34,13 @@ pub enum Verified {
 
 const SEGMENT: &str = "segments/current.hb";
 /// Names the database that last committed into [`SEGMENT`] and the end it
-/// committed. Written after each acknowledged commit, so it never names more
-/// than a committed database row does.
-const BINDING: &str = "segments/current.binding";
+/// committed. Replaced durably when the writer opens and synced when the store
+/// closes; after each acknowledged commit only its end is overwritten in place,
+/// unsynced, so an operating-system crash can leave an earlier end but never
+/// a later one than a committed database row.
+const OWNER: &str = "segments/current.owner";
 const WRITER_LOCK: &str = "segments/current.lock";
-struct Binding {
+struct SegmentOwner {
     database: String,
     committed: u64,
 }
@@ -68,6 +70,19 @@ struct Inner {
     mode: u32,
     state: Mutex<State>,
     pending_claims: RwLock<()>,
+}
+impl Drop for Inner {
+    /// A clean close makes the last in-place end durable.
+    fn drop(&mut self) {
+        let writing = self
+            .state
+            .get_mut()
+            .map(|s| s.writer.is_some())
+            .unwrap_or(false);
+        if writing && let Ok(file) = std::fs::File::open(self.root.join(OWNER)) {
+            let _ = file.sync_all();
+        }
+    }
 }
 #[derive(Clone)]
 pub struct Blobs(Arc<Inner>);
@@ -385,8 +400,8 @@ impl Blobs {
             self.refuse_foreign_tail(state)?;
             let writer =
                 SegmentWriter::open(self.root(), SEGMENT, state.committed_end, &[], self.0.mode)?;
-            // A writer is installed only once its binding is durable.
-            self.write_binding(state)?;
+            // A writer is installed only once its owner record is durable.
+            self.replace_owner(state)?;
             state.writer = Some(writer);
             state.writer_lock = Some(lock);
         }
@@ -415,7 +430,7 @@ impl Blobs {
 
     /// Opening the writer cuts the segment back to the committed end. Allow
     /// that only for a tail this database appended and never committed: the
-    /// binding must name this database and no end beyond the one it records.
+    /// owner record must name this database and no end beyond the one it records.
     fn refuse_foreign_tail(&self, state: &State) -> Result<()> {
         let segment = self.root().join(SEGMENT);
         let length = match std::fs::metadata(&segment) {
@@ -434,20 +449,20 @@ impl Blobs {
                 reason,
             })
         };
-        let Ok(binding) = self.read_binding() else {
-            return refuse("its binding cannot be read");
+        let Ok(owner) = self.read_owner() else {
+            return refuse("its owner record cannot be read");
         };
-        let Some(binding) = binding else {
+        let Some(owner) = owner else {
             return refuse(if state.recorded {
-                "no binding records which database wrote the segment"
+                "no owner record names which database wrote the segment"
             } else {
                 "the database records no segment at all"
             });
         };
-        if state.database.as_deref() != Some(binding.database.as_str()) {
+        if state.database.as_deref() != Some(owner.database.as_str()) {
             return refuse("the segment was last committed by a different database");
         }
-        if binding.committed > state.committed_end {
+        if owner.committed > state.committed_end {
             return refuse(
                 "this database committed further before, so it is older than the segment",
             );
@@ -455,8 +470,8 @@ impl Blobs {
         Ok(())
     }
 
-    fn read_binding(&self) -> Result<Option<Binding>> {
-        let text = match std::fs::read_to_string(self.root().join(BINDING)) {
+    fn read_owner(&self) -> Result<Option<SegmentOwner>> {
+        let text = match std::fs::read_to_string(self.root().join(OWNER)) {
             Ok(text) => text,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.into()),
@@ -471,32 +486,69 @@ impl Blobs {
             }
         }
         match (database, committed) {
-            (Some(database), Some(committed)) => Ok(Some(Binding {
+            (Some(database), Some(committed)) => Ok(Some(SegmentOwner {
                 database,
                 committed,
             })),
             _ => Err(crate::Error::Invalid(format!(
-                "{} is not a segment binding",
-                self.root().join(BINDING).display()
+                "{} is not a segment owner record",
+                self.root().join(OWNER).display()
             ))),
         }
     }
 
-    /// Replace the binding with the database and end this writer now holds.
-    fn write_binding(&self, state: &State) -> Result<()> {
+    /// The owner record's text. The end has a fixed width so that an
+    /// in-place overwrite replaces it exactly.
+    fn owner_text(database: &str, committed: u64) -> String {
+        format!("database {database}\ncommitted {committed:020}\n")
+    }
+
+    /// Replace the owner record with the database and end this writer now
+    /// holds: synced, renamed into place and its directory synced.
+    fn replace_owner(&self, state: &State) -> Result<()> {
         let Some(database) = &state.database else {
             return Ok(());
         };
-        let path = self.root().join(BINDING);
-        let partial = path.with_extension("binding.partial");
+        let path = self.root().join(OWNER);
+        let partial = path.with_extension("owner.partial");
         let mut file = std::fs::File::create(&partial)?;
         std::io::Write::write_all(
             &mut file,
-            format!("database {database}\ncommitted {}\n", state.committed_end).as_bytes(),
+            Self::owner_text(database, state.committed_end).as_bytes(),
         )?;
         file.sync_all()?;
         std::fs::rename(&partial, &path)?;
-        std::fs::File::open(path.parent().expect("binding parent"))?.sync_all()?;
+        std::fs::File::open(path.parent().expect("owner parent"))?.sync_all()?;
+        Ok(())
+    }
+
+    /// Overwrite the record's end after an acknowledged commit, without
+    /// syncing: a sync here would cost each commit about as much as the
+    /// database's own. Losing the write leaves an earlier end; see
+    /// docs/materials.md for what that weakens.
+    fn advance_owner(&self, state: &State) -> Result<()> {
+        let Some(database) = &state.database else {
+            return Ok(());
+        };
+        let path = self.root().join(OWNER);
+        // Never recreated here: a missing record means something removed it
+        // while this writer held the segment, which the operator should see.
+        let file = match std::fs::OpenOptions::new().write(true).open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(crate::Error::Invalid(format!(
+                    "{} was removed while sinexd was writing the segment; the commit is \
+                     in the database, and restarting sinexd writes the record again",
+                    path.display()
+                )));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        std::os::unix::fs::FileExt::write_all_at(
+            &file,
+            Self::owner_text(database, state.committed_end).as_bytes(),
+            0,
+        )?;
         Ok(())
     }
 

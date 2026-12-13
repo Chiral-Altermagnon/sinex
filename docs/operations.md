@@ -65,7 +65,7 @@ the segment at its committed boundary before admitting input. Producers retain
 unacknowledged frames and source positions for retry. The publisher advances
 its position only after JetStream acknowledges the completion marker.
 
-First boot creates the schema for an empty database. Subsequent startups check its installed version and declaration identity. When a version brings a schema upgrade, `sinexd` refuses to start, names the command ([admission.md](admission.md#schema-evolution)) and exits with status 78 (`EX_CONFIG`); `sinexd admin schema` exits with the same status for an older schema. systemd applies `RestartPreventExitStatus` only to a unit's main process, so the module's `preStart` lets status 78 from `sinexd admin schema` through and `sinexd run` then exits 78 itself; the unit lists 78 in `RestartPreventExitStatus` and stays stopped without restarting until the upgrade runs. A blob segment holding bytes the database cannot claim ([materials](materials.md)) exits 65 (`EX_DATAERR`), which the unit also does not restart. With `sinexd` stopped, run `systemctl start sinex-schema-upgrade` (`sinexd admin upgrade` as the Sinex user), which returns when the one upgrade transaction commits or rolls back, then start `sinexd`. Producers keep spooling while the daemon is stopped, so an upgrade pauses admission, not capture.
+First boot creates the schema for an empty database. Subsequent startups check its installed version and declaration identity. When a version brings a schema upgrade, `sinexd` refuses to start, names the command ([admission.md](admission.md#schema-evolution)) and exits with status 78 (`EX_CONFIG`); `sinexd admin schema` exits with the same status for an older schema. systemd applies `RestartPreventExitStatus` only to a unit's main process, so the module's `preStart` lets status 78 from `sinexd admin schema` through and `sinexd run` then exits 78 itself; the unit lists 65 and 78 in `RestartPreventExitStatus` and stays stopped without restarting until the upgrade runs. A blob segment holding bytes the database cannot claim ([materials](materials.md)) exits 65 (`EX_DATAERR`), which the unit also does not restart. With `sinexd` stopped, run `systemctl start sinex-schema-upgrade` (`sinexd admin upgrade` as the Sinex user), which returns when the one upgrade transaction commits or rolls back, then start `sinexd`. Producers keep spooling while the daemon is stopped, so an upgrade pauses admission, not capture.
 
 ### PostgreSQL tuning
 
@@ -357,6 +357,10 @@ sinexd admin restore-database --database 'postgresql:///sinex?host=/run/postgres
 
 If the command fails or is interrupted, retry in a fresh database. Restore
 the segment prefixes and the available producer state before starting Sinex.
+Always put back a database and the segment from the same backup: the segment's
+owner record may lag the newest commit after a crash, so it cannot catch every
+older copy of the same database put back against a newer segment
+([materials](materials.md)).
 A backup whose producers were not all copied says so in its manifest.
 
 The restored core answers as it did at the boundary. Its snapshot includes

@@ -240,7 +240,7 @@ impl Blobs {
             advanced = true;
         }
         if advanced {
-            self.write_binding(&state)?;
+            self.advance_owner(&state)?;
         }
         Ok(())
     }
