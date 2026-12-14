@@ -20,6 +20,10 @@ pub const WAITING_INPUTS_CAP: i64 = 100_000;
 pub const DIRTY_KEYS: &str = "dirty_keys";
 pub const WAITING_KEYS: &str = "waiting_keys";
 pub const REFUSED_WORK: &str = "refused_work";
+/// The commit position of a keyed derivation's oldest dirty mark. Against the
+/// writer's sampled commit positions it dates the mark, which a count of keys
+/// cannot: a steady count may be the same keys or ones replaced each pass.
+pub const OLDEST_DIRTY: &str = "oldest_dirty_seq";
 
 /// One part's numbers, as a sample records them.
 #[derive(Clone, Debug, PartialEq)]
@@ -100,6 +104,7 @@ pub async fn read(
              (SELECT count(*) FROM derivation.dirty k WHERE k.derivation = d.name) AS "dirty!",
              (SELECT count(*) FROM derivation.waiting w WHERE w.derivation = d.name) AS "waiting!",
              (SELECT count(*) FROM derivation.refusals f WHERE f.derivation = d.name) AS "refused!",
+             (SELECT min(k.first_dirty_seq) FROM derivation.dirty k WHERE k.derivation = d.name) AS oldest_dirty,
              coalesce(p.commit_seq, 0) AS "position!"
            FROM registry.derivations d
              LEFT JOIN core.consumer_positions p ON p.consumer = 'derivation/' || d.name
@@ -113,6 +118,9 @@ pub async fn read(
             (WAITING_KEYS, d.waiting),
             (REFUSED_WORK, d.refused),
         ];
+        if let Some(oldest) = d.oldest_dirty {
+            measures.push((OLDEST_DIRTY, oldest));
+        }
         if let Some((_, kinds)) = per_event.iter().find(|(name, _)| *name == d.name.as_str()) {
             let kinds: Vec<String> = kinds.iter().map(|kind| (*kind).to_owned()).collect();
             let (waiting, at_least) =
