@@ -1085,20 +1085,51 @@ async fn nearest(
     Ok(out)
 }
 
-/// Live committed and unhidden events after `after_seq`, in writer order,
+/// Where a per-event pass has reached: a commit position and the last input
+/// covered within it, `None` covering the whole position. Several readings
+/// share one position (a restore batch), so the position alone cannot resume
+/// a page or writer batch that ended inside it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Cursor {
+    pub seq: i64,
+    pub after: Option<Uuid>,
+}
+
+impl Cursor {
+    /// The whole of `seq` and everything before it.
+    pub fn through(seq: i64) -> Self {
+        Self { seq, after: None }
+    }
+
+    /// Just past `committed`.
+    pub fn past(committed: &Committed) -> Self {
+        Self {
+            seq: committed.commit_seq,
+            after: Some(committed.event.id.0),
+        }
+    }
+
+    /// Whether `committed` is after this cursor.
+    pub fn before(&self, committed: &Committed) -> bool {
+        (committed.commit_seq, committed.event.id.0) > (self.seq, self.after.unwrap_or(Uuid::max()))
+    }
+}
+
+/// Live committed and unhidden events after `after`, in writer order,
 /// ending early once their payloads pass `bytes` (the first is always read).
 pub async fn after_seq(
     conn: &mut PgConnection,
     event_types: &[String],
-    after_seq: i64,
+    after: Cursor,
     limit: i64,
     bytes: i64,
 ) -> Result<Vec<Committed>> {
     let selected: Vec<crate::commit_log::Selected> = sqlx::query_file!(
         "src/derivations/sql/after_seq.sql",
         event_types,
-        after_seq,
+        after.seq,
         limit,
+        after.after,
     )
     .fetch_all(&mut *conn)
     .await?
@@ -1270,28 +1301,60 @@ pub struct Waiting {
 
 /// The pending keys of `derivation` whose deadline is at or before `now`,
 /// oldest first. Inputs that change a pending key mark it through its reads.
+/// A deadline does not override a hold: a key dirtied at a position a running
+/// operation holds, and every key of a derivation whose version switch is
+/// unfinished, wait as [`dirty`] keys do.
 pub async fn waiting(
     conn: &mut PgConnection,
     derivation: &str,
+    held: &crate::HeldKeys,
     now: time::OffsetDateTime,
 ) -> Result<Vec<Waiting>> {
-    Ok(sqlx::query!(
+    let holds = held.now();
+    let rows = sqlx::query!(
         r#"SELECT w.key, w.since FROM derivation.waiting w
            WHERE w.derivation = $1 AND w.refresh_at <= $2
              AND NOT EXISTS (SELECT 1 FROM derivation.refusals f
                WHERE f.derivation = $1 AND f.input = jsonb_build_object('key', w.key))
+             AND NOT EXISTS (SELECT 1 FROM derivation.dirty d
+               WHERE d.derivation = $1 AND d.key = w.key
+                 AND d.last_dirty_seq = ANY($3::bigint[]))
+             AND NOT EXISTS (SELECT 1 FROM core.operations o
+               WHERE o.kind = 'producer_switch' AND o.result IS NULL
+                 AND o.start_seq IS NOT NULL AND o.scope->>'derivation' = $1)
            ORDER BY w.since, w.key"#,
         derivation,
         now,
+        &holds.positions,
     )
     .fetch_all(&mut *conn)
-    .await?
-    .into_iter()
-    .map(|r| Waiting {
-        key: r.key,
-        since: Timestamp(r.since),
-    })
-    .collect())
+    .await?;
+    // As in [`dirty`]: a hold committed while the query ran was visible first.
+    let holds = held.now();
+    let mut kept = Vec::with_capacity(rows.len());
+    for row in rows {
+        if !holds.positions.is_empty()
+            && sqlx::query_scalar!(
+                r#"SELECT EXISTS (SELECT 1 FROM derivation.dirty
+                     WHERE derivation = $1 AND key = $2 AND last_dirty_seq = ANY($3::bigint[])) AS "held!""#,
+                derivation,
+                row.key,
+                &holds.positions,
+            )
+            .fetch_one(&mut *conn)
+            .await?
+        {
+            continue;
+        }
+        kept.push(row);
+    }
+    Ok(kept
+        .into_iter()
+        .map(|r| Waiting {
+            key: r.key,
+            since: Timestamp(r.since),
+        })
+        .collect())
 }
 
 /// The events stored as inputs of `keys`: for each, the events its key
@@ -1354,6 +1417,34 @@ pub struct OutputValue {
     pub equivalence_key: Option<String>,
     pub class: sinex_model::Class,
     pub payload: Value,
+}
+
+/// Whether `version` of `derivation` produced a live output under `key`. A
+/// key the current version cannot decode is an obsolete shape to retire when
+/// only other versions wrote under it, and a defect to refuse when this
+/// version did.
+pub async fn key_has_live_output_of_version(
+    conn: &mut PgConnection,
+    derivation: &str,
+    key: &Value,
+    version: u32,
+) -> Result<bool> {
+    Ok(sqlx::query_scalar!(
+        r#"SELECT EXISTS (
+             SELECT 1 FROM derivation.outputs o
+             JOIN core.events e ON e.id = o.event_id
+             JOIN core.runs r ON r.id = e.run_id
+             JOIN core.manifests m ON m.id = r.manifest_id
+             WHERE o.derivation = $1 AND o.key = $2 AND o.selected IS NOT FALSE
+               AND m.version = $3
+               AND NOT EXISTS (SELECT 1 FROM audit.archived a WHERE a.event_id = o.event_id)
+           ) AS "owned!""#,
+        derivation,
+        key,
+        version.to_string(),
+    )
+    .fetch_one(conn)
+    .await?)
 }
 
 pub async fn key_output_values(
@@ -1510,12 +1601,26 @@ pub async fn position(conn: &mut PgConnection, derivation: &str) -> Result<i64> 
     crate::commit_log::consumer_position(conn, &consumer(derivation)).await
 }
 
+/// A per-event derivation's [`Cursor`].
+pub async fn cursor(conn: &mut PgConnection, derivation: &str) -> Result<Cursor> {
+    Ok(sqlx::query!(
+        "SELECT commit_seq, after_event FROM core.consumer_positions WHERE consumer = $1",
+        consumer(derivation)
+    )
+    .fetch_optional(&mut *conn)
+    .await?
+    .map_or_else(Cursor::default, |row| Cursor {
+        seq: row.commit_seq,
+        after: row.after_event,
+    }))
+}
+
 /// Reset a per-event producer only as part of an explicit version switch.
 /// Its largest output order stays, so the outputs it admits next are newer
 /// than every earlier one.
 pub async fn reset_position(conn: &mut PgConnection, derivation: &str) -> Result<()> {
     sqlx::query!(
-        "UPDATE core.consumer_positions SET commit_seq = 0, updated_at = now() WHERE consumer = $1",
+        "UPDATE core.consumer_positions SET commit_seq = 0, after_event = NULL, updated_at = now() WHERE consumer = $1",
         consumer(derivation)
     )
     .execute(&mut *conn)
@@ -1582,9 +1687,9 @@ pub async fn comparisons(
         page_size,
         before,
     )
-    .fetch_all(conn)
+    .fetch_all(&mut *conn)
     .await?;
-    Ok(rows
+    let mut kept: Vec<StoredComparison> = rows
         .into_iter()
         .map(|r| StoredComparison {
             id: r.id,
@@ -1601,7 +1706,50 @@ pub async fn comparisons(
             examples: r.examples,
             context: r.context,
         })
-        .collect())
+        .collect();
+    resolve_old_payloads(conn, &mut kept).await?;
+    Ok(kept)
+}
+
+/// A comparison keeps references to its old outputs. Their payloads are read
+/// now, as this connection's grants show them; a tombstoned output has none.
+async fn resolve_old_payloads(
+    conn: &mut PgConnection,
+    kept: &mut [StoredComparison],
+) -> Result<()> {
+    let old = |example: &Value| {
+        example["old"]["event"]
+            .as_str()
+            .and_then(|id| Uuid::parse_str(id).ok())
+    };
+    let ids: Vec<Uuid> = kept
+        .iter()
+        .filter_map(|c| c.examples.as_array())
+        .flatten()
+        .filter_map(old)
+        .collect();
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let payloads: std::collections::HashMap<Uuid, Value> = sqlx::query!(
+        r#"SELECT id AS "id!", payload AS "payload!" FROM core.visible_events WHERE id = ANY($1)"#,
+        &ids
+    )
+    .fetch_all(&mut *conn)
+    .await?
+    .into_iter()
+    .map(|row| (row.id, row.payload))
+    .collect();
+    for example in kept
+        .iter_mut()
+        .filter_map(|c| c.examples.as_array_mut())
+        .flatten()
+    {
+        if let Some(payload) = old(example).and_then(|id| payloads.get(&id)) {
+            example["old"]["payload"] = payload.clone();
+        }
+    }
+    Ok(())
 }
 
 pub mod selection;
