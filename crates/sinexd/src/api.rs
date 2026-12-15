@@ -478,6 +478,7 @@ async fn follow(
                 continue;
             }
             let mut page = Page {
+                total: false,
                 size: Some(1000),
                 cursor: None,
             };
