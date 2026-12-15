@@ -182,6 +182,10 @@ pub(crate) const STEPS: &[Step] = &[
         name: "derivation_reads",
         statements: derivation_reads,
     },
+    Step::Sql {
+        name: "binding_keys",
+        statements: binding_keys,
+    },
 ];
 
 /// Keys record the spans they read, which replace output coverage and
@@ -397,6 +401,27 @@ fn stored_key_inputs() -> Vec<String> {
         .into(),
     ];
     after.changes_from(&before)
+}
+
+/// A stored binding's part comes from its name, which `Binding::named`
+/// spelled `source:input#part@host`. The resolved input needs the binding's
+/// own host, so it is recorded when that host next records the binding.
+fn binding_keys() -> Vec<String> {
+    vec![
+        "ALTER TABLE raw.bindings ADD COLUMN IF NOT EXISTS key_input text,
+           ADD COLUMN IF NOT EXISTS part text"
+            .into(),
+        "UPDATE raw.bindings SET part = substr(binding,
+           length(source) + length(input) + 3,
+           length(binding) - length(source) - length(input) - 3 - length(settings->>'host'))
+         WHERE part IS NULL
+           AND starts_with(binding, source || ':' || input || '#')
+           AND right(binding, length(settings->>'host') + 1) = '@' || (settings->>'host')
+           AND length(binding) > length(source) + length(input) + 3 + length(settings->>'host')"
+            .into(),
+        crate::tables::BINDINGS_KEY
+            .replace("CREATE UNIQUE INDEX", "CREATE UNIQUE INDEX IF NOT EXISTS"),
+    ]
 }
 
 /// Library reads compute shown values from the curation records, so the
