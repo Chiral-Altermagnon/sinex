@@ -2644,5 +2644,5 @@ async fn append_integrity_failure_keeps_ingress_unacknowledged_and_spooled(
     assert_eq!(decoded, original);
     drop(ingest);
     drop(writer);
-    task.await.unwrap();
+    task.await.unwrap().unwrap();
 }

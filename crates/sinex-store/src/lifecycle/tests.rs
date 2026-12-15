@@ -176,7 +176,7 @@ fn blob(n: u8) -> String {
 
 async fn operate(conn: &mut PgConnection, act: Act, scope: Scope, roots: i64) -> Ended {
     let op = begin(conn, act, "agent:test", scope).await.unwrap();
-    run_on(conn, &op, Progress::default(), roots, &NoDerivations)
+    drive_on(conn, &op, Progress::default(), roots, &NoDerivations)
         .await
         .unwrap()
 }
@@ -544,10 +544,11 @@ async fn archive_moves_whole_chains(db: devkit::pg::TestDatabase) {
         ),
         "a comparison writes nothing"
     );
-    let Ended::Ok { counts, operation } =
-        run_on(&mut conn, &op, Progress::default(), 16, &NoDerivations)
-            .await
-            .unwrap()
+    let Ended::Ok {
+        counts, operation, ..
+    } = drive_on(&mut conn, &op, Progress::default(), 16, &NoDerivations)
+        .await
+        .unwrap()
     else {
         panic!("archive refused");
     };
@@ -722,6 +723,7 @@ async fn refusal_per_batch(db: devkit::pg::TestDatabase) {
         operation: restore,
         counts,
         refusals,
+        ..
     } = stopped
     else {
         panic!("expected a stop after one batch: {stopped:?}");
@@ -743,7 +745,7 @@ async fn refusal_per_batch(db: devkit::pg::TestDatabase) {
     operate(&mut conn, Act::Archive, events(&[&blocker]), 1).await;
     let (op, progress) = stored(&mut conn, restore).await.unwrap();
     assert_eq!(progress.batches, 1);
-    let ended = run_on(&mut conn, &op, progress, 1, &NoDerivations)
+    let ended = drive_on(&mut conn, &op, progress, 1, &NoDerivations)
         .await
         .unwrap();
     assert!(matches!(ended, Ended::Ok { .. }), "{ended:?}");
@@ -1001,7 +1003,10 @@ async fn archive_material_archives_readings(db: devkit::pg::TestDatabase) {
 
     let scope = Scope::Materials { materials: vec![m] };
     let ended = operate(&mut conn, Act::Archive, scope.clone(), 1).await;
-    let Ended::Ok { counts, operation } = ended else {
+    let Ended::Ok {
+        counts, operation, ..
+    } = ended
+    else {
         panic!("{ended:?}");
     };
     assert_eq!(counts.materials, 1);
@@ -1435,14 +1440,14 @@ async fn an_operation_stopped_early_holds_nothing(db: devkit::pg::TestDatabase) 
 /// clear first.
 #[devkit::test]
 async fn keys_held_by_a_stopped_operation_are_free_at_start(db: devkit::pg::TestDatabase) {
-    let mut stopped = context(&db).await;
+    let held = crate::HeldKeys::default();
+    let mut stopped = context(&db).await.with_held_keys(held.clone());
     archive_after_its_first_batch(&mut stopped).await;
-    let held = stopped.held_keys();
     assert_eq!(dirty_keys(&mut stopped, &held).await, 0);
     stopped.close().await.unwrap();
 
-    let mut started = context(&db).await;
-    let held = started.held_keys();
+    let held = crate::HeldKeys::default();
+    let mut started = context(&db).await.with_held_keys(held.clone());
     assert_eq!(dirty_keys(&mut started, &held).await, 1);
 }
 
@@ -1485,6 +1490,7 @@ async fn restore_rederives_aggregates(db: devkit::pg::TestDatabase) {
     let Ended::Ok {
         counts,
         operation: restore,
+        ..
     } = operate(&mut conn, Act::Restore, events(&[&a]), 16).await
     else {
         panic!("restore refused");

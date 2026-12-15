@@ -857,7 +857,9 @@ pub(crate) async fn claim(mut connection: PgConnection) -> Result<AdmissionConte
 
 /// Run the writer until every handle is dropped. A failed batch is rolled back
 /// and refused; the writer continues with the next. If the connection is lost
-/// it reconnects to `url` before the next batch.
+/// the writer stops with an error: the daemon exits, and the next start runs
+/// the recovery (backup policy, segment tail, unreferenced extents) that an
+/// in-process reconnect would skip.
 ///
 /// `store` is the content store the batches' bytes are in. The writer admits a
 /// batch only while every file it registers is there; it also deletes the
@@ -870,10 +872,8 @@ pub(crate) async fn run(
     queues: Queues,
     keys: Arc<dyn DirtyKeys>,
     store: Option<Blobs>,
-) {
-    // A writer without a daemon around it reports a refused segment through
-    // the failed write itself.
-    let _ = run_notifying(url, connection, queues, keys, store, watch::channel(0).0).await;
+) -> crate::Result<()> {
+    run_notifying(url, connection, queues, keys, store, watch::channel(0).0).await
 }
 
 /// [`run`], also counting committed batches on `commits`, which wakes the
@@ -888,7 +888,7 @@ pub(crate) async fn run_notifying(
     keys: Arc<dyn DirtyKeys>,
     store: Option<Blobs>,
     commits: watch::Sender<u64>,
-) -> Option<String> {
+) -> crate::Result<()> {
     connection = connection
         .with_blobs(store.clone())
         .with_held_keys(queues.held_keys.clone());
@@ -900,7 +900,7 @@ pub(crate) async fn run_notifying(
             Some(job) = queues.live.recv() => job,
             Some(job) = queues.derived.recv() => job,
             Some(job) = queues.bulk.recv() => job,
-            else => return None,
+            else => return Ok(()),
         };
         // A release leaves deferred extent punching to do. The next writer group
         // attempts it; no reopen, timer, or second task is needed.
@@ -919,22 +919,24 @@ pub(crate) async fn run_notifying(
                     Err(WriteError::SegmentAhead(message)) => Some(message.clone()),
                     _ => None,
                 };
-                if !answer(&mut connection, &url, store, &commits, $reply, result).await {
-                    return None;
-                }
-                if ahead.is_some() {
-                    eprintln!("sinexd writer: the blob segment cannot be claimed; stopping");
-                    return ahead;
+                answer(&mut connection, &commits, $reply, result).await?;
+                if let Some(message) = ahead {
+                    return Err(Error::Failure(
+                        command_surface::Failure::new(
+                            command_surface::FailureKind::Refused,
+                            message,
+                        )
+                        .with_code(sinex_store::failure::SEGMENT_AHEAD),
+                    ));
                 }
                 // A commit whose segment owner record could not be synced was
                 // refused. Stop rather than answer anything more, including a
                 // resend that would find that commit recorded; the restart
                 // writes the record again before accepting any work.
                 if store.is_some_and(Blobs::owner_unsynced) {
-                    eprintln!(
-                        "sinexd writer: the segment owner record could not be synced; stopping"
-                    );
-                    return None;
+                    return Err(Error::internal(
+                        "the segment owner record could not be synced",
+                    ));
                 }
             }};
         }
@@ -1105,41 +1107,28 @@ pub(crate) async fn run_notifying(
     }
 }
 
-/// Reconnect a lost writer before releasing the caller's typed answer.
+/// Release the caller's typed answer. A failure on a lost connection stops
+/// the writer after the caller has its answer.
 async fn answer<R>(
     connection: &mut AdmissionContext,
-    url: &str,
-    store: Option<&Blobs>,
     commits: &watch::Sender<u64>,
     reply: Reply<R>,
     result: Result<R, WriteError>,
-) -> bool {
-    if matches!(
-        &result,
-        Err(WriteError::Refused(_)
-            | WriteError::InvalidData(_)
-            | WriteError::Unavailable(_)
-            | WriteError::Internal(_))
-    ) && connection.ping().await.is_err()
-        && let Ok(fresh) = PgConnection::connect(url).await
-    {
-        match claim(fresh).await {
-            Ok(fresh) => {
-                *connection = fresh
-                    .with_blobs(store.cloned())
-                    .with_held_keys(connection.held_keys());
-            }
-            Err(error) => {
-                let _ = reply.send(Err(WriteError::Refused(error.to_string())));
-                return false;
-            }
+) -> crate::Result<()> {
+    let lost = match &result {
+        Ok(_) => {
+            commits.send_modify(|n| *n += 1);
+            None
         }
-    }
-    if result.is_ok() {
-        commits.send_modify(|n| *n += 1);
-    }
+        Err(_) => connection.ping().await.err(),
+    };
     let _ = reply.send(result);
-    true
+    match lost {
+        Some(cause) => Err(Error::internal(format!(
+            "the writer lost its database connection: {cause}"
+        ))),
+        None => Ok(()),
+    }
 }
 
 fn batch_timings(outcome: &mut Outcome, events: Option<usize>, queue: Duration, service: Duration) {

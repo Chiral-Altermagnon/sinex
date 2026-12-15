@@ -515,6 +515,17 @@ impl Api {
             let mut conn = self.acquire(caller).await?;
             let row = sinex_store::diagnostics::positions(&mut conn).await?;
             let holds = sinex_store::backup::open_summary(&mut conn).await?;
+            // A switch holds every key of its derivation until it ends;
+            // `sinexd admin abandon-switch` closes one that cannot.
+            let switches: Vec<Value> =
+                sinex_store::derivations::selection::unfinished_switches(&mut conn)
+                    .await?
+                    .into_iter()
+                    .map(|switch| {
+                        json!({"derivation": switch.derivation, "operation": switch.operation,
+                            "selected_at": switch.selected_at})
+                    })
+                    .collect();
             let rules = sinex_store::signals::rule_rows(
                 &mut conn,
                 sinex_model::event_types::signal::RuleWritten::EVENT_TYPE,
@@ -522,7 +533,7 @@ impl Api {
             )
             .await?;
             parts.done("positions");
-            Ok::<_, Error>((row, holds, rules))
+            Ok::<_, Error>((row, holds, rules, switches))
         };
         let telemetry = async {
             let mut conn = self.acquire(caller).await?;
@@ -586,7 +597,7 @@ impl Api {
             ))
         };
         let (
-            (row, open_backup_holds, rule_rows),
+            (row, open_backup_holds, rule_rows, unfinished_switches),
             mut telemetry,
             (refusals, producer_errors, derivation_refusals),
             producer_versions,
@@ -713,6 +724,7 @@ impl Api {
         let watches = json!({"configured":self.source_config.signals.is_some(),"rules":rule_rows.into_iter().map(|(id,payload)|json!({"citation":format!("sinex:ev/{id}"),"rule":payload})).collect::<Vec<_>>()});
         let details = json!({
            "commit_seq": row.commit_seq,
+           "unfinished_switches": unfinished_switches,
            "schema_version": row.schema_version,
            "failures_24h": row.failures_24h,
            // Inputs that cannot be read admit no records, so no record failure

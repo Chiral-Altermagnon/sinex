@@ -93,6 +93,12 @@ fn operations(c: &Checks) -> String {
     )
 }
 
+/// The derivations whose switch is unfinished, which every dirty-key read
+/// checks.
+pub(crate) const UNFINISHED_SWITCHES: &str = "CREATE INDEX operations_unfinished_switch
+  ON core.operations ((scope->>'derivation'))
+  WHERE kind = 'producer_switch' AND result IS NULL AND start_seq IS NOT NULL";
+
 pub(crate) const OPERATION_REQUESTS: &str = "CREATE TABLE core.operation_requests (
   operation_id uuid PRIMARY KEY REFERENCES core.operations(id),
   caller text NOT NULL,
@@ -461,6 +467,7 @@ pub(crate) fn tables(c: &Checks) -> Vec<String> {
   events bigint NOT NULL DEFAULT 0
 )".into(),
         operations(c),
+        UNFINISHED_SWITCHES.into(),
         OPERATION_REQUESTS.into(),
         OPERATION_ROWS.into(),
         OWNED_BLOB_RELEASES.into(),
@@ -641,7 +648,6 @@ pub(crate) fn after_tables() -> Vec<String> {
             .iter()
             .map(|s| (*s).into()),
     );
-    out.extend(blob_changes());
     out
 }
 
@@ -736,22 +742,6 @@ fn kind_columns() -> String {
         Validation::Unvalidated.as_db(),
         Validation::check("validation")
     )
-}
-
-/// Blob-only admissions also need a position when pairing a store with a restored database.
-fn blob_changes() -> Vec<String> {
-    vec![
-        "INSERT INTO core.counters (name, value) VALUES ('blob_changes', 0)".into(),
-        "CREATE FUNCTION core.note_blob_change() RETURNS trigger LANGUAGE plpgsql AS $$
-BEGIN
-  UPDATE core.counters SET value = value + 1 WHERE name = 'blob_changes';
-  RETURN NULL;
-END $$"
-            .into(),
-        "CREATE TRIGGER blob_changes AFTER INSERT OR DELETE OR TRUNCATE ON core.blobs
-         FOR EACH STATEMENT EXECUTE FUNCTION core.note_blob_change()"
-            .into(),
-    ]
 }
 
 const BLOB_SEGMENTS: &str = "CREATE TABLE core.blob_segments (

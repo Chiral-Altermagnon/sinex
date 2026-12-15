@@ -762,7 +762,7 @@ async fn every_derivation_gives_the_same_outputs_at_once_and_piece_by_piece(
         ..
     } = once;
     drop(handle);
-    _writer.await.unwrap();
+    _writer.await.unwrap().unwrap();
     drop(_db);
 
     // The same world in five pieces, newest first, deriving after each.

@@ -180,8 +180,7 @@ async fn interrupted_writer_rolls_back_after_disconnect_and_allows_exact_frame_r
                 Arc::new(NoDerivations),
                 Some(store),
             )
-            .await;
-            Ok(())
+            .await
         });
         let pending = offered(if detects_disconnect {
             "held-new"
@@ -315,8 +314,7 @@ async fn shutdown_releases_source_and_backup_waiting_on_publication(db: devkit::
             Arc::new(NoDerivations),
             Some(store),
         )
-        .await;
-        Ok(())
+        .await
     });
     let mut pending = shutdown_batch("held-publication");
     let event = pending.records.first_mut().unwrap();
@@ -570,8 +568,7 @@ async fn source_copy_cancellation_keeps_pending_frame_and_progress_for_retry(
             Arc::new(NoDerivations),
             Some(store),
         )
-        .await;
-        Ok(())
+        .await
     });
     let mut pending = shutdown_batch("copy-pending");
     let sinex_model::RecordOutcome::Events { events, .. } = &mut pending.records[0] else {

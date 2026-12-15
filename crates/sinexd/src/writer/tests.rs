@@ -93,7 +93,7 @@ async fn live_batches_go_before_queued_bulk_work(db: devkit::pg::TestDatabase) {
     assert_eq!(live_seq, 1, "the live batch committed first");
     assert!(bulk_seqs.iter().all(|s| *s > live_seq));
     drop(handle);
-    writer.await.unwrap();
+    writer.await.unwrap().unwrap();
 }
 
 #[devkit::test]
@@ -123,7 +123,7 @@ async fn a_refused_batch_does_not_stop_the_writer(db: devkit::pg::TestDatabase) 
         1
     );
     drop(handle);
-    writer.await.unwrap();
+    writer.await.unwrap().unwrap();
 }
 
 /// No silent loss under backpressure: with the writer stalled, far
@@ -172,7 +172,7 @@ async fn a_stalled_writer_makes_producers_wait_and_loses_nothing(db: devkit::pg:
     }
     assert_eq!(seqs.len(), N);
     drop(handle);
-    writer.await.unwrap();
+    writer.await.unwrap().unwrap();
 }
 
 /// One writer per database: a second claim is refused while the
@@ -270,7 +270,7 @@ async fn queued_checks_reject_a_revoked_unlock_and_roll_back_before_commit(
         1
     );
     drop(handle);
-    writer.await.unwrap();
+    writer.await.unwrap().unwrap();
 }
 
 /// A capture that stored its bytes before a tombstone removed the same bytes
@@ -401,7 +401,7 @@ async fn a_batch_whose_bytes_are_not_stored_is_refused(db: devkit::pg::TestDatab
         "integrity refusal cannot be recorded as source success"
     );
     drop(handle);
-    writer.await.unwrap();
+    writer.await.unwrap().unwrap();
 }
 
 #[devkit::test]
@@ -581,7 +581,7 @@ async fn source_content_refusals_keep_material_failures_and_advance_the_cursor(
             .unwrap();
     assert_eq!(cursor["offset"], bytes.len());
     drop(handle);
-    writer.await.unwrap();
+    writer.await.unwrap().unwrap();
 }
 
 #[devkit::test]
@@ -742,8 +742,11 @@ async fn schema_is_validated_after_waiting_for_the_writer_claim(db: devkit::pg::
     assert!(won);
 }
 
+/// A writer that loses its connection answers the job it was running and
+/// stops, so the daemon restarts through its recovery instead of resuming
+/// on a fresh connection.
 #[devkit::test]
-async fn reconnect_reclaims_and_reloads_privacy(db: devkit::pg::TestDatabase) {
+async fn a_lost_connection_stops_the_writer(db: devkit::pg::TestDatabase) {
     let url = db.url(None);
     let mut connection = claim(PgConnection::connect(&url).await.unwrap())
         .await
@@ -752,9 +755,9 @@ async fn reconnect_reclaims_and_reloads_privacy(db: devkit::pg::TestDatabase) {
         .fetch_one(&mut connection)
         .await
         .unwrap();
-    let [warm, lost, reconnected] = batches(
+    let [warm, lost, after] = batches(
         &mut connection,
-        ["warm", "lost connection", "new connection"],
+        ["warm", "lost connection", "after the loss"],
     )
     .await;
     let (handle, queues) = channels();
@@ -766,39 +769,21 @@ async fn reconnect_reclaims_and_reloads_privacy(db: devkit::pg::TestDatabase) {
         None,
     ));
     handle.submit(Priority::Live, warm).await.unwrap();
-    let mut changes = PgConnection::connect(&url).await.unwrap();
-    sinex_store::privacy::set_source_class(&mut changes, "t", sinex_model::Class::Guarded, "test")
-        .await
-        .unwrap();
+    let mut other = PgConnection::connect(&url).await.unwrap();
     sqlx::query("SELECT pg_terminate_backend($1, 5000)")
         .bind(pid)
-        .execute(&mut changes)
+        .execute(&mut other)
         .await
         .unwrap();
     assert!(handle.submit(Priority::Live, lost).await.is_err());
-    let outcome = handle.submit(Priority::Live, reconnected).await.unwrap();
-    let class: String = sqlx::query_scalar("SELECT class FROM core.events WHERE id=$1")
-        .bind(outcome.admitted_ids[0].0)
-        .fetch_one(&mut changes)
-        .await
-        .unwrap();
-    assert_eq!(
-        class, "guarded",
-        "reconnected writer loads the current minimum class of the source"
+    assert!(
+        writer.await.unwrap().is_err(),
+        "the writer stops with the connection error"
     );
-    sinex_store::query::set_grants(&mut changes, "guarded")
-        .await
-        .unwrap();
-    let visible: String = sqlx::query_scalar("SELECT class FROM core.visible_events WHERE id=$1")
-        .bind(outcome.admitted_ids[0].0)
-        .fetch_one(&mut changes)
-        .await
-        .unwrap();
-    assert_eq!(visible, "guarded");
-    assert!(outcome.timings.contains_key("queue"));
-    assert!(outcome.timings.contains_key("commit"));
-    drop(handle);
-    writer.await.unwrap();
+    assert!(matches!(
+        handle.submit(Priority::Live, after).await,
+        Err(WriteError::Stopped)
+    ));
 }
 
 #[devkit::test]
@@ -877,7 +862,7 @@ async fn backup_release_dirties_held_punches_for_the_next_group_without_reopen(
         before
     );
     drop(handle);
-    writer.await.unwrap();
+    writer.await.unwrap().unwrap();
 }
 
 #[test]

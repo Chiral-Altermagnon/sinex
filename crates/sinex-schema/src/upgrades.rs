@@ -198,6 +198,10 @@ pub(crate) const STEPS: &[Step] = &[
         name: "narrow_query_metadata_epoch",
         statements: crate::query_cursors::narrow_epoch,
     },
+    Step::Sql {
+        name: "blob_positions_and_switch_holds",
+        statements: blob_positions_and_switch_holds,
+    },
 ];
 
 /// Keys record the spans they read, which replace output coverage and
@@ -479,4 +483,18 @@ fn binding_keys() -> Vec<String> {
 /// table that cached them goes; its rows were a function of those records.
 fn shown_values_on_read() -> Vec<String> {
     vec!["DROP TABLE IF EXISTS core.library_shown".into()]
+}
+
+/// A transaction that registers stored bytes takes a commit position, so a
+/// backup snapshot compares `commit_seq` alone and the separate count of
+/// blob-table changes goes. Unfinished switches hold their derivation's
+/// keys durably, so the dirty-key read finds them by index.
+fn blob_positions_and_switch_holds() -> Vec<String> {
+    vec![
+        "DROP TRIGGER IF EXISTS blob_changes ON core.blobs".into(),
+        "DROP FUNCTION IF EXISTS core.note_blob_change()".into(),
+        "DELETE FROM core.counters WHERE name = 'blob_changes'".into(),
+        "ALTER TABLE core.backup_holds DROP COLUMN IF EXISTS blob_changes".into(),
+        crate::tables::UNFINISHED_SWITCHES.replace("CREATE INDEX", "CREATE INDEX IF NOT EXISTS"),
+    ]
 }

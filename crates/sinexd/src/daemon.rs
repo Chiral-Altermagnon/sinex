@@ -318,7 +318,7 @@ async fn serve(
     let url = o.database.clone();
     let writer_store = blobs.clone();
     tasks.spawn("writer", async move {
-        match writer::run_notifying(
+        writer::run_notifying(
             url,
             writer_conn,
             queues,
@@ -327,13 +327,6 @@ async fn serve(
             commits_tx,
         )
         .await
-        {
-            Some(message) => Err(Error::Failure(
-                command_surface::Failure::new(command_surface::FailureKind::Refused, message)
-                    .with_code(sinex_store::failure::SEGMENT_AHEAD),
-            )),
-            None => Ok(()),
-        }
     });
 
     let runner = derivation_runner::DerivationRunner::start(
