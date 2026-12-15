@@ -38,7 +38,6 @@ fn declarations_are_deterministic_and_named() {
         "core.events",
         "core.live_locations",
         "core.live_equivalence",
-        "core.commit_log",
         "audit.archive_changes",
         "raw.materials",
         "raw.positions",
@@ -587,6 +586,7 @@ async fn copy_fields_upgrade_indexes_only_copy_payloads_including_archived_readi
 }
 
 mod compression;
+mod delivery_steps;
 mod lifecycle;
 mod live_intervals;
 mod output_ranges;
@@ -701,8 +701,12 @@ async fn binding_keys_upgrade_takes_parts_from_planned_names(db: devkit::pg::Tes
     )
     .await
     .unwrap();
+    // The version this step upgrades from; later steps run after it.
+    let before = version_before(
+        |step| matches!(step, upgrades::Step::Sql { name, .. } if *name == "binding_keys"),
+    );
     sqlx::query("INSERT INTO sinex_schema.applied(version) VALUES ($1)")
-        .bind(VERSION - 1)
+        .bind(before)
         .execute(&mut conn)
         .await
         .unwrap();

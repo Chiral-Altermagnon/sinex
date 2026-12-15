@@ -328,13 +328,10 @@ async fn serve(
         )
         .await
         {
-            Some(message) => Err(Error::Stopped {
-                exit: crate::error::SEGMENT_AHEAD_EXIT,
-                failure: command_surface::Failure::new(
-                    command_surface::FailureKind::Refused,
-                    message,
-                ),
-            }),
+            Some(message) => Err(Error::Failure(
+                command_surface::Failure::new(command_surface::FailureKind::Refused, message)
+                    .with_code(sinex_store::failure::SEGMENT_AHEAD),
+            )),
             None => Ok(()),
         }
     });

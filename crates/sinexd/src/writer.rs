@@ -111,9 +111,8 @@ impl From<WriteError> for command_surface::Failure {
             WriteError::StorageRefused(_) => {
                 Failure::new(FailureKind::Refused, message).with_code("storage_refused")
             }
-            WriteError::SegmentAhead(_) => {
-                Failure::new(FailureKind::Refused, message).with_code("segment_ahead")
-            }
+            WriteError::SegmentAhead(_) => Failure::new(FailureKind::Refused, message)
+                .with_code(sinex_store::failure::SEGMENT_AHEAD),
             WriteError::Unavailable(_) => {
                 let mut failure = Failure::new(FailureKind::NotRunning, message)
                     .with_code("database_unavailable");
