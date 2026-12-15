@@ -11,6 +11,11 @@ Privacy in Sinex is an optional output feature the operator configures: field hi
 - **Output rules are opt-in.** With no effective rule or access restriction,
   a caller sees the complete answer. Hints and detector declarations have no
   effect until a rule uses them.
+- **Every source declares its class.** There is no default. Sources carrying
+  personal communications, history or authored content declare `guarded`;
+  machine telemetry and work records may declare `open`. The operator's
+  `privacy-class` floor can raise a source's class, never lower it, and
+  replay applies it to stored readings.
 - **Changing defaults keeps access.** Moving protection from admission to
   output preserves effective access until the operator chooses different
   defaults. Agent access to guarded sources and distribution of the operator
