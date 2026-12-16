@@ -527,7 +527,9 @@ fn parse_input(args: &[String], options: &mut Options) -> Result<Option<Line>, F
         ));
     }
     if raw && (options.directory.is_some() || options.read_format.is_some() || rows.explain) {
-        return Err(bad("raw bytes cannot be combined with --to, --format or --explain"));
+        return Err(bad(
+            "raw bytes cannot be combined with --to, --format or --explain",
+        ));
     }
     if raw {
         raw::select(&mut request, &rows, follow)?;
