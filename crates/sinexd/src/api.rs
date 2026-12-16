@@ -123,6 +123,8 @@ pub(crate) struct Config {
     pub socket: PathBuf,
     pub listen: Option<SocketAddr>,
     pub tokens: Tokens,
+    /// Told the daemon is ready once every listener is bound.
+    pub notify: Option<crate::notify::Notify>,
 }
 
 #[derive(Clone)]
@@ -754,6 +756,7 @@ pub(crate) async fn serve(
         }
         None => None,
     };
+    crate::notify::ready(config.notify.as_ref());
     shutdown.await;
     let _ = stop.send(true);
     // No detached copy can keep policy or snapshot ownership past API shutdown.
