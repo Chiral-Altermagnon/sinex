@@ -166,7 +166,7 @@ fn listing(
         "--page-size" => {
             let size = argument()?
                 .parse::<u64>()
-                .map_err(|_| bad("page-size needs a positive integer"))?;
+                .map_err(|e| bad(format!("page-size needs a positive integer: {e}")))?;
             if size == 0 {
                 return Err(bad("page-size needs a positive integer"));
             }
@@ -735,7 +735,7 @@ fn print_answer<T: serde::Serialize>(
             super::output::emit(&format!("{note}\n"));
         }
     } else {
-        let value = serde_json::to_value(&answer).expect("answer serializes");
+        let value = serde_json::to_value(answer).expect("answer serializes");
         super::print_json(&value);
     }
     if !line.options.json {

@@ -138,7 +138,9 @@ impl Operation for StatusOperation {
             // still being read rather than setup.
             let progress = context.clone();
             let report = move |stage: String, parts: u64| {
-                let _ = progress.progress(stage, parts, None);
+                // The enclosing deadline owns cancellation. This callback only
+                // refreshes the diagnostic that the deadline will return.
+                progress.progress(stage, parts, None).ok();
             };
             let status = crate::request_deadline::run(remaining, async move {
                 api.status(&caller, &report).await
@@ -610,8 +612,10 @@ impl Api {
                         .as_ref()
                         .map(|at| at.parse::<i64>())
                         .transpose()
-                        .map_err(|_| {
-                            Error::bad_request("read --at needs an exact commit position")
+                        .map_err(|error| {
+                            Error::bad_request(format!(
+                                "read --at needs an exact commit position: {error}"
+                            ))
                         })?
                         .unwrap_or(position);
                     match read.view {
