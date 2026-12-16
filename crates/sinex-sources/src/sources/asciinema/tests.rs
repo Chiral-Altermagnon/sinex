@@ -4,6 +4,7 @@ use serde_json::json;
 fn read(parts: &[&[u8]]) -> (Vec<CastEvent>, Vec<Vec<u8>>) {
     let manifest = sinex_model::Manifest::from_json(json!({"path": "/a/sess-1/session.cast"}));
     let context = RecordContext {
+        location: None,
         manifest: &manifest,
         member: None,
     };
@@ -112,6 +113,7 @@ fn following_an_existing_cast_does_not_need_the_excluded_header() {
         json!({"path":"/synthetic/session-a/session.cast","file_offset":1024}),
     );
     let context = RecordContext {
+        location: None,
         manifest: &manifest,
         member: None,
     };

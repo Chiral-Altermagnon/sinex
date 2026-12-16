@@ -10,6 +10,7 @@ pub mod account;
 pub mod activity;
 pub mod analysis;
 pub mod browser;
+pub mod bus;
 pub mod capture;
 pub mod code;
 pub mod communication;
@@ -230,6 +231,9 @@ pub const ALL: &[RegisteredEventType] = &[
     info::<library::FilenameHints>(RecallClass::Presentation),
     info::<imported_text::TranscriptCue>(RecallClass::Ambient),
     info::<imported_text::OcrText>(RecallClass::Ambient),
+    info::<bus::BusMessage>(RecallClass::Ambient),
+    info::<bus::BusBootstrap>(RecallClass::State),
+    info::<bus::NotificationReply>(RecallClass::Act),
     info::<capture::Gap>(RecallClass::Incident),
     info::<forecast::Issued>(RecallClass::Act),
     info::<forecast::Resolved>(RecallClass::Presentation),

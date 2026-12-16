@@ -915,7 +915,7 @@ in
           # Prepared files inherit the frame GID so producers can hard-link them.
           ${pkgs.coreutils}/bin/install -d -m 2700 -g ${escapeShellArg cfg.producerGroup} -- ${escapeShellArg "${cfg.session.stateDir}/tmp"}
         '';
-        # busctl, wl-paste, grim, pw-record and ffmpeg run as capture children.
+        # busctl sends desktop warnings. The other children capture clipboard and media.
         path = with pkgs; [ systemd wl-clipboard grim pipewire ffmpeg-headless ];
         script = ''
           exec ${cfg.package}/bin/sinex-session run \

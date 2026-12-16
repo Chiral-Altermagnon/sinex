@@ -24,6 +24,7 @@ pub mod accessibility;
 pub mod activity;
 pub mod activitywatch;
 pub mod attribution;
+pub mod bus;
 pub mod calendar;
 pub mod conversation;
 pub mod derived_event;
@@ -504,6 +505,7 @@ pub fn per_event() -> Vec<Box<dyn AnyPerEvent>> {
 pub fn per_event_with(configuration: &Configuration) -> Result<Vec<Box<dyn AnyPerEvent>>, String> {
     let mut all: Vec<Box<dyn AnyPerEvent>> = vec![
         Box::new(accessibility::Accessibility),
+        Box::new(bus::DesktopBus),
         Box::new(embedding::Embeddings),
         Box::new(library::Hints),
     ];

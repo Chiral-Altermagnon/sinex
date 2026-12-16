@@ -428,7 +428,7 @@ impl AppendFile {
         state: &mut AppendState,
         part: u64,
     ) -> Result<Acquired, DriverError> {
-        self.read(cursor, state, part, false, &InputAccess::Local)
+        self.read(cursor, state, part, false, &InputAccess::Local, self.framer)
     }
 
     pub(crate) fn acquire(
@@ -437,7 +437,19 @@ impl AppendFile {
         state: &mut AppendState,
         access: &InputAccess,
     ) -> Result<Acquired, DriverError> {
-        self.read(cursor, state, PART, false, access)
+        self.acquire_with_eof(cursor, state, access, self.framer)
+    }
+
+    /// Only a closed input can declare a trailing partial record a failure.
+    /// At intermediate part boundaries framing must still wait for more bytes.
+    pub(crate) fn acquire_with_eof(
+        &self,
+        cursor: &Value,
+        state: &mut AppendState,
+        access: &InputAccess,
+        eof: Framer,
+    ) -> Result<Acquired, DriverError> {
+        self.read(cursor, state, PART, false, access, eof)
     }
 
     /// One look at the file. `rewritten_in_place` reads it as a new revision
@@ -450,6 +462,7 @@ impl AppendFile {
         part: u64,
         rewritten_in_place: bool,
         access: &InputAccess,
+        eof: Framer,
     ) -> Result<Acquired, DriverError> {
         let previous: Cursor = if cursor.is_null() {
             Cursor::default()
@@ -584,10 +597,10 @@ impl AppendFile {
             data.reserve_exact(usize::try_from(want).unwrap_or(usize::MAX));
             file.seek(SeekFrom::Start(start))?;
             (&mut file).take(want).read_to_end(&mut data)?;
-            let mut framed = self.framer.frame(&data);
             if want >= available {
-                break framed;
+                break eof.frame(&data);
             }
+            let mut framed = self.framer.frame(&data);
             // The window ends before the file does: where a record ends only
             // when the next begins, its last record may be one that the rest
             // of the file continues.
@@ -686,7 +699,7 @@ impl AppendFile {
                 // Grown or edited: read as a new record below.
                 Some(&(0, _)) => replaced = Some(open.location()),
                 // The record is no longer there to read.
-                _ => return self.read(cursor, state, part, true, access),
+                _ => return self.read(cursor, state, part, true, access, eof),
             }
         }
         let restarted = start == 0 && !cursor.is_null();

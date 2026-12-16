@@ -170,6 +170,7 @@ fn attempts(reader: &mut Crawl) -> Vec<(PageFetched, usize)> {
         };
         let manifest = material.manifest.clone();
         let context = RecordContext {
+            location: None,
             manifest: &manifest,
             member: None,
         };
