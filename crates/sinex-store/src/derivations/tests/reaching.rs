@@ -372,6 +372,7 @@ async fn assert_nearest_reads(conn: &mut PgConnection, named: &impl Fn(&str) -> 
     let w = Bounds::window(at(995), at(1200)).unwrap();
     let n = Neighbour {
         kinds: vec![
+            Kind::only("work.act", &[("act", "act inside the window")]),
             Kind::only("state.interval", &[("state_kind", "desktop.focus")]),
             Kind::only("state.interval", &[("state_kind", "desktop.focus")]),
             Kind::only("state.interval", &[("state_kind", "systemd.unit")]),
@@ -412,13 +413,45 @@ async fn assert_nearest_reads(conn: &mut PgConnection, named: &impl Fn(&str) -> 
             ],
         ),
     ] {
-        let found: Vec<_> = nearest(&mut tx, w, &n, after, &[], &mut Vec::new())
+        let rows = nearest(&mut tx, w, &n, after, &[], &mut Vec::new())
             .await
-            .unwrap()
-            .into_iter()
-            .map(|row| row.event.id)
-            .collect();
+            .unwrap();
+        let found: Vec<_> = rows.iter().map(|row| row.event.id).collect();
         assert_eq!(found, expected.map(named));
+
+        // Duplicate filters must not consume a second slot. Each value gets
+        // its own limit even when another value has a closer neighbour.
+        let mut grouped = n.clone();
+        grouped.per = Some("state_kind");
+        grouped.count = 2;
+        let mut reads = Vec::new();
+        let by_state = nearest(&mut tx, w, &grouped, after, &rows, &mut reads)
+            .await
+            .unwrap();
+        let ids_for = |state: &str| {
+            by_state
+                .iter()
+                .filter(|row| row.event.payload["state_kind"] == state)
+                .map(|row| row.event.id)
+                .collect::<Vec<_>>()
+        };
+        let focus = if after {
+            ["focus inside the window", "focus opening inside the window"]
+        } else {
+            [
+                "focus spanning the window",
+                "focus ends a microsecond before the window",
+            ]
+        };
+        assert_eq!(ids_for("desktop.focus"), focus.map(named));
+        let units: Vec<_> = after
+            .then(|| named("unit inside the window"))
+            .into_iter()
+            .collect();
+        assert_eq!(ids_for("systemd.unit"), units);
+        assert_eq!(by_state.len(), focus.len() + units.len());
+        let groups = if after { 2 } else { 1 };
+        assert_eq!(reads.len(), groups * n.kinds.len());
     }
     tx.commit().await.unwrap();
 }
