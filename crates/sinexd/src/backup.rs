@@ -348,23 +348,28 @@ pub(crate) async fn local_sources(
     }
 }
 
-/// Every required producer's state was copied, exactly once.
+/// Every required producer answered exactly once.
 pub(crate) fn producers_complete(
-    producer_snapshots: &[sinex_model::backup::ProducerSnapshot],
-    required_producers: &Option<Vec<String>>,
+    snapshots: &[sinex_model::backup::ProducerSnapshot],
+    required: &Option<Vec<String>>,
 ) -> bool {
-    required_producers.as_ref().is_some_and(|required| {
-        required.len() == producer_snapshots.len()
-            && required.iter().all(|producer| {
-                producer_snapshots
-                    .iter()
-                    .filter(|snapshot| {
-                        &snapshot.producer == producer && snapshot.unavailable.is_none()
+    let Some(required) = required else {
+        return false;
+    };
+    let mut missing: std::collections::BTreeSet<_> = required.iter().collect();
+    missing.len() == required.len()
+        && snapshots.iter().all(|s| {
+            let identity = if s.producer == "@daemon" {
+                s.run_id.is_none()
+            } else {
+                sinex_protocol::nats::valid_producer(&s.producer)
+                    && s.run_id.as_deref().is_some_and(|id| {
+                        uuid::Uuid::parse_str(id).is_ok_and(|u| u.get_version_num() == 7)
                     })
-                    .count()
-                    == 1
-            })
-    })
+            };
+            identity && s.unavailable.is_none() && missing.remove(&s.producer)
+        })
+        && missing.is_empty()
 }
 
 /// Record the boundary in `output`, and refuse a backup whose producer set
