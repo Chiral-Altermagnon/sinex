@@ -352,7 +352,7 @@ A **watch** is a saved query with a declared delivery rule, and the only way Sin
 surfaces anything unasked: `sinex 'QUERY' save NAME --watch`, listed by `sinex
 watches`, with a full rule written as `sinex query:NAME note RULE-JSON --as watch` and
 stored as `signal.rule`. The rule schema, evaluator, decision function, interrupt
-budget, inhibition, outcomes, `wait`, `backtest` and desktop notifications are common
+budget, inhibition, outcomes, `wait` and desktop notifications are common
 signals, whose conformance cases run in Sinex. Sinex supplies its catalog, configured
 value targets and action commands, occurrence identity from the logical row, and
 attention inputs (presence, focus, deep work, breakpoints) from the
@@ -374,8 +374,8 @@ the evidence without firing again; an unknown start stays unknown.
   (another product's forwarded report). Each delivery stores its decision, holds and
   attention, so why something fired or did not interrupt is a query.
 - **Acts:** read, accept, reject or defer a delivery and set quiet hours. `--wait D`
-  blocks until a query first matches or empties; `read --view backtest` replays a rule
-  over history. Neither writes anything.
+  blocks until a query first matches or empties; `read --view backtest`, which is not
+  built, is to replay a rule over history. Neither writes anything.
 - **Three deliveries, one mechanism:** a notice, a value, or an action naming a
   configured command, run outside `sinexd` with the triggering citation as its last
   argument, whose result returns as events.
