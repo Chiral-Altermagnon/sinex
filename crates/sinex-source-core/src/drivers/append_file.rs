@@ -6,6 +6,7 @@
 //! complete records are read, as a new part; if they do not, the file was
 //! rewritten and is read again as a new revision. A same-length edit in the
 //! middle of a history is a rewrite, never an append and never unchanged.
+//! Only a capture's own spool is not hashed again while it grows ([`SameFile`]).
 //!
 //! A rewritten file (zsh expiring duplicates, an editor saving the whole
 //! file) is aligned against the previous revision: records whose bytes the
@@ -99,6 +100,60 @@ pub struct Cursor {
     /// its start so the next read sees it whole again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open_record: Option<OpenRecord>,
+    /// Another file took the path, and none of its records was complete yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left: Option<Left>,
+}
+
+/// The file that was followed before another one took its path. What was
+/// written to it after the last look is not read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Left {
+    /// How far it was read.
+    pub offset: u64,
+    /// When the last look at it and the first look at the new file began, in
+    /// nanoseconds since the epoch.
+    pub looked_ns: i128,
+    pub found_ns: i128,
+}
+
+/// The manifest detail holding a [`LeftFile`].
+const LEFT: &str = "left";
+
+/// A followed file whose end may not have been read, as the material of the
+/// file after it records it.
+#[derive(Serialize, Deserialize)]
+struct LeftFile {
+    file: Left,
+    /// Where this material's first fresh record starts, 0 without one: the
+    /// gap is cited there, once.
+    record: usize,
+}
+
+/// The time in which records may have been written to a followed file that
+/// is no longer at its path, as a gap of `stream` cited at a record offset.
+pub(crate) fn left_gap(
+    manifest: &sinex_model::Manifest,
+    stream: &str,
+) -> Option<Result<(usize, sinex_model::event_types::capture::Gap), String>> {
+    let left = manifest.details.get(LEFT)?;
+    Some(
+        LeftFile::deserialize(left)
+            .map_err(|e| e.to_string())
+            .and_then(|LeftFile { file: left, record }| {
+                let at = |ns| sinex_model::Timestamp::from_unix_ns(ns).map_err(|e| e.to_string());
+                let start = at(left.looked_ns)?;
+                let gap = sinex_model::event_types::capture::Gap {
+                    stream: stream.to_owned(),
+                    start: Some(start),
+                    end: Some(at(left.found_ns)?.max(start)),
+                    reason: "replaced".into(),
+                    sequence: None,
+                };
+                Ok((record, gap))
+            })
+            .map_err(|e| format!("replaced file: {e}")),
+    )
 }
 
 /// A record that can still grow: where it was read and what its bytes were.
@@ -258,6 +313,30 @@ impl AppendState {
     }
 }
 
+/// What makes the file at the path the one the cursor was taken in, given
+/// that the bytes before the cursor are unchanged.
+enum SameFile<'a> {
+    /// Its inode: another program may put another file at the path.
+    Inode,
+    /// Nothing more: only capture writes a spool, and a spool restored from a
+    /// backup has the bytes read before in new files. A segment only grows,
+    /// so the check of those bytes is carried on from the last look and they
+    /// are read again only by a new reader or in a new file. A segment cut or
+    /// changed in place, which capture never does, leaves no gap.
+    Content(&'a mut Option<SpoolRead>),
+    /// Nothing: the record the cursor rests at is gone, so the file is read
+    /// as a new revision.
+    Rewritten,
+}
+
+/// The part of a spool segment its reader has read, so that a look at the
+/// grown segment does not read it again.
+pub(crate) struct SpoolRead {
+    inode: u64,
+    offset: u64,
+    prefix: Prefix,
+}
+
 impl AppendFile {
     pub(crate) fn restore_part(
         &self,
@@ -413,6 +492,7 @@ impl AppendFile {
             through: 0,
             history_waits: true,
             open_record: None,
+            left: None,
         })
         .expect("cursor serializes"))
     }
@@ -428,7 +508,14 @@ impl AppendFile {
         state: &mut AppendState,
         part: u64,
     ) -> Result<Acquired, DriverError> {
-        self.read(cursor, state, part, false, &InputAccess::Local, self.framer)
+        self.read(
+            cursor,
+            state,
+            part,
+            SameFile::Inode,
+            &InputAccess::Local,
+            self.framer,
+        )
     }
 
     pub(crate) fn acquire(
@@ -437,30 +524,39 @@ impl AppendFile {
         state: &mut AppendState,
         access: &InputAccess,
     ) -> Result<Acquired, DriverError> {
-        self.acquire_with_eof(cursor, state, access, self.framer)
+        self.read(cursor, state, PART, SameFile::Inode, access, self.framer)
     }
 
-    /// Only a closed input can declare a trailing partial record a failure.
-    /// At intermediate part boundaries framing must still wait for more bytes.
-    pub(crate) fn acquire_with_eof(
+    /// The next records of a segment in a capture's own spool. It only grows,
+    /// so there is no rewrite to align against.
+    ///
+    /// Only a closed input can declare a trailing partial record a failure,
+    /// as `eof` frames it. At intermediate part boundaries framing must still
+    /// wait for more bytes.
+    pub(crate) fn acquire_spooled(
         &self,
         cursor: &Value,
-        state: &mut AppendState,
+        read: &mut Option<SpoolRead>,
         access: &InputAccess,
         eof: Framer,
     ) -> Result<Acquired, DriverError> {
-        self.read(cursor, state, PART, false, access, eof)
+        self.read(
+            cursor,
+            &mut AppendState::default(),
+            PART,
+            SameFile::Content(read),
+            access,
+            eof,
+        )
     }
 
-    /// One look at the file. `rewritten_in_place` reads it as a new revision
-    /// although the bytes before the cursor are unchanged: the record the
-    /// cursor rests at is gone.
+    /// One look at the file.
     fn read(
         &self,
         cursor: &Value,
         state: &mut AppendState,
         part: u64,
-        rewritten_in_place: bool,
+        mut same: SameFile<'_>,
         access: &InputAccess,
         eof: Framer,
     ) -> Result<Acquired, DriverError> {
@@ -536,12 +632,34 @@ impl AppendFile {
         // `histappend`) keeps the waiting bytes as its prefix and adds new
         // records after them, and those records are read like an append.
         let kept = if !cursor.is_null()
-            && !rewritten_in_place
-            && (previous.inode == inode || previous.history_waits)
+            && match same {
+                SameFile::Inode => previous.inode == inode || previous.history_waits,
+                SameFile::Content(_) => true,
+                SameFile::Rewritten => false,
+            }
             && previous.offset <= size
         {
-            let prefix = Prefix::read(&mut file, previous.offset)?;
-            (Some(prefix.digest()) == previous.window).then_some(prefix)
+            let carried = match &mut same {
+                SameFile::Content(read) => read
+                    .take()
+                    .filter(|read| read.inode == inode && read.offset == previous.offset),
+                _ => None,
+            };
+            let prefix = match carried {
+                Some(read) => read.prefix,
+                None => Prefix::read(&mut file, previous.offset)?,
+            };
+            let unchanged = Some(prefix.digest()) == previous.window;
+            if let SameFile::Content(read) = &mut same
+                && unchanged
+            {
+                **read = Some(SpoolRead {
+                    inode,
+                    offset: previous.offset,
+                    prefix: prefix.clone(),
+                });
+            }
+            unchanged.then_some(prefix)
         } else {
             None
         };
@@ -625,7 +743,9 @@ impl AppendFile {
                 || after.ctime_ns != facts.ctime_ns;
             let racy = looked < mtime.max(ctime) + RACY_NS;
             let stable = same_file
-                && if changed || racy {
+                && if matches!(same, SameFile::Content(_)) {
+                    after.size >= Some(start + consumed as u64)
+                } else if changed || racy {
                     let expected = if start > 0 {
                         kept.as_ref()
                             .expect("an appended prefix was checked")
@@ -699,7 +819,7 @@ impl AppendFile {
                 // Grown or edited: read as a new record below.
                 Some(&(0, _)) => replaced = Some(open.location()),
                 // The record is no longer there to read.
-                _ => return self.read(cursor, state, part, true, access, eof),
+                _ => return self.read(cursor, state, part, SameFile::Rewritten, access, eof),
             }
         }
         let restarted = start == 0 && !cursor.is_null();
@@ -716,6 +836,15 @@ impl AppendFile {
             through: previous.through,
             history_waits: previous.history_waits,
             open_record: None,
+            left: if restarted && revision == RevisionChange::Replaced && !intact {
+                Some(previous.left.unwrap_or(Left {
+                    offset: previous.offset,
+                    looked_ns: previous.looked_ns,
+                    found_ns: looked,
+                }))
+            } else {
+                previous.left
+            },
             unrecorded_rewrite: if restarted
                 && matches!(
                     revision,
@@ -785,6 +914,16 @@ impl AppendFile {
                 )
             });
         let mut kept_runs = Vec::new();
+        // A writer that replaces its file with the history it keeps (a shell
+        // on exit) carries over the newest record read. A file without it is
+        // another one, and the end of the first may be unread.
+        let left = base.left.filter(|_| {
+            state.order.back().is_none_or(|(newest, _, _)| {
+                !records
+                    .iter()
+                    .any(|&(s, e)| blake3::hash(&data[s..e]).as_bytes() == newest)
+            })
+        });
         let (records, aligned, removed) = if restarted_records {
             let mut previous = std::mem::take(state);
             let aligning = !previous.is_empty();
@@ -840,6 +979,15 @@ impl AppendFile {
             Some(prefix) if start > 0 => prefix,
             _ => Prefix::empty(),
         };
+        if let SameFile::Content(read) = same {
+            let mut prefix = prefix.clone();
+            prefix.0.update(&bytes);
+            *read = Some(SpoolRead {
+                inode,
+                offset: start + bytes.len() as u64,
+                prefix,
+            });
+        }
         let tail_source = std::sync::Arc::clone(&bytes);
         let material_len = bytes.len();
         let history_waits = base.history_waits;
@@ -872,12 +1020,19 @@ impl AppendFile {
                 unrecorded_rewrite: None,
                 history_waits,
                 open_record,
+                left: None,
             })
             .expect("cursor serializes")
         };
         let mut manifest = sinex_model::Manifest::from_json(
             json!({"path": self.path.display().to_string(), "host": self.host, "file_offset": start, "media_type": "text/plain"}),
         );
+        if let Some(file) = left {
+            let record = records.first().map_or(0, |&(start, _)| start);
+            manifest
+                .details
+                .insert(LEFT.into(), json!(LeftFile { file, record }));
+        }
         if aligned {
             manifest.records = Some(records.clone());
             if !kept_runs.is_empty() {
@@ -1107,6 +1262,7 @@ fn append_error(id: MaterialId, reason: impl std::fmt::Display) -> DriverError {
 
 /// What a cursor knows of the bytes before its offset, to tell that a later
 /// look finds them unchanged.
+#[derive(Clone)]
 struct Prefix(blake3::Hasher);
 
 impl Prefix {

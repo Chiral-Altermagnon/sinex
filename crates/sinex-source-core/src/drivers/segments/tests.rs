@@ -73,6 +73,27 @@ fn rotation_preserves_capture_and_acknowledgment_releases_only_unpinned_predeces
     assert_eq!(segments(root).unwrap(), [1]);
 }
 
+/// A backup restores a segment's bytes in a new file.
+#[devkit::test]
+fn a_restored_segment_is_read_on_from_the_cursor() {
+    let dir = tempfile::tempdir().unwrap();
+    let (spool, restored) = (dir.path().join("spool"), dir.path().join("restored"));
+    std::fs::create_dir(&spool).unwrap();
+    std::fs::create_dir(&restored).unwrap();
+    let mut writer = SegmentWriter::open(&spool, Rotation::default(), header("a"), false).unwrap();
+    let packet = |n: u8| pcapng::packet(0, n.into(), n.into(), &[n; 20], "{}").unwrap();
+    writer.append(1, &packet(1)).unwrap();
+    writer.sync().unwrap();
+    let first = reader(&spool).poll(&Value::Null).unwrap().material.unwrap();
+    writer.append(2, &packet(2)).unwrap();
+    writer.sync().unwrap();
+    std::fs::copy(spool.join(name(0)), restored.join(name(0))).unwrap();
+    let next = reader(&restored).poll(&admitted(&first)).unwrap();
+    let next = next.material.unwrap();
+    assert_eq!(body(&next), packet(2));
+    assert_eq!(next.previous_part, Some(first.id));
+}
+
 #[devkit::test]
 fn active_tail_waits_and_interruption_preserves_every_byte_before_reconnect() {
     let dir = tempfile::tempdir().unwrap();
@@ -160,7 +181,12 @@ fn recovery_clears_the_outage_only_after_its_statistics_record() {
             "stream",
         )
         .unwrap();
-    assert!(live_stream::stored_unable(root).unwrap().is_none());
+    // The stream runs again. What stays in the spool is the running capture's
+    // own mark, which would date a kill from here.
+    assert!(live_stream::unable().iter().all(|(spool, _)| spool != root));
+    let running = live_stream::stored_unable(root).unwrap().unwrap();
+    assert_eq!(running.outage, live_stream::Outage::Interrupted);
+    assert_eq!(running.since, at);
     let material = reader(root).poll(&Value::Null).unwrap().material.unwrap();
     let (start, end) = *material.records.last().unwrap();
     assert!(matches!(
@@ -168,6 +194,8 @@ fn recovery_clears_the_outage_only_after_its_statistics_record() {
         Some((pcapng::Block::Statistics { .. }, _))
     ));
     writer.close().unwrap();
+    let ended = live_stream::stored_unable(root).unwrap().unwrap();
+    assert_eq!(ended.outage, live_stream::Outage::NotRunning);
 }
 
 #[devkit::test]

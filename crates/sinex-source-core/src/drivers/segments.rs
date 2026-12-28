@@ -1,7 +1,7 @@
 //! Append-only pcapng capture. Segment numbers order files, capture UUIDs
 //! delimit parser history. A successor seals an interrupted predecessor even
 //! if the writer never reached its explicit close marker.
-use super::append_file::{AppendFile, AppendState};
+use super::append_file::{AppendFile, SpoolRead};
 use super::live_stream::{self, Rotation};
 use super::{Acquired, DriverError, pcapng, spool_health};
 use crate::binding::Reader;
@@ -129,6 +129,7 @@ pub struct SegmentWriter {
     dirty: bool,
     failed: bool,
     health: Option<spool_health::Counter>,
+    watch: Option<live_stream::Watch>,
 }
 
 impl SegmentWriter {
@@ -163,6 +164,7 @@ impl SegmentWriter {
             synced: None,
             dirty: false,
             failed: false,
+            watch: None,
         };
         writer.start()?;
         Ok(writer)
@@ -220,7 +222,8 @@ impl SegmentWriter {
         Ok(())
     }
 
-    /// Preserve the outage until the statistics block carrying it is durable.
+    /// The stream is watched from `at` on. Preserve the outage until the
+    /// statistics block carrying it is durable.
     pub fn resume_gap(
         &mut self,
         at: Timestamp,
@@ -237,9 +240,8 @@ impl SegmentWriter {
             })?;
             self.record(&block)?;
             self.sync()?;
-            live_stream::clear_unable(&self.dir)?;
-            self.directory.file.sync_all()?;
         }
+        self.watch = Some(live_stream::Watch::begin(&self.dir, at)?);
         Ok(())
     }
 
@@ -291,6 +293,7 @@ pub struct Segments {
     input: InputRef,
     more: bool,
     staged: Option<InputAccess>,
+    read: Option<SpoolRead>,
 }
 
 impl Segments {
@@ -300,6 +303,7 @@ impl Segments {
             input,
             more: false,
             staged: None,
+            read: None,
         }
     }
 }
@@ -377,8 +381,7 @@ impl Reader for Segments {
             } else {
                 file.framer
             };
-            let mut acquired =
-                file.acquire_with_eof(&inner, &mut AppendState::default(), access, eof)?;
+            let mut acquired = file.acquire_spooled(&inner, &mut self.read, access, eof)?;
             acquired.input = self.input.clone();
             let Some(material) = acquired.material.as_mut() else {
                 if acquired.observation.unavailable.is_none() && later {

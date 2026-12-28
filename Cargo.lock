@@ -4360,6 +4360,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "sinex-analyze"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "command-surface",
+ "devkit",
+ "jiff",
+ "serde",
+ "serde_json",
+ "sinex-analysis",
+ "sinex-client",
+ "sinex-derivations",
+ "sinex-features",
+ "sinex-model",
+ "tokio",
+]
+
+[[package]]
 name = "sinex-capture"
 version = "0.1.0"
 dependencies = [
@@ -4369,6 +4387,24 @@ dependencies = [
  "sinex-source-core",
  "sinex-sources",
  "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "sinex-client"
+version = "0.1.0"
+dependencies = [
+ "command-surface",
+ "devkit",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "serde",
+ "serde_json",
+ "sinex-commands",
+ "sinex-features",
+ "sinex-model",
+ "sinex-protocol",
  "tokio",
 ]
 
@@ -4503,7 +4539,6 @@ name = "sinex-library"
 version = "0.1.0"
 dependencies = [
  "authored",
- "blake3",
  "devkit",
  "ranking",
  "rustix",
@@ -4523,6 +4558,19 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "sinex-media"
+version = "0.1.0"
+dependencies = [
+ "command-surface",
+ "devkit",
+ "sinex-client",
+ "sinex-features",
+ "sinex-model",
+ "sinex-transport",
+ "tokio",
 ]
 
 [[package]]
@@ -4792,17 +4840,16 @@ dependencies = [
  "command-surface",
  "devkit",
  "futures",
- "http-body-util",
- "hyper",
- "hyper-util",
  "jiff",
  "mcp-relaunch",
  "rmcp",
  "rustix",
  "serde",
  "serde_json",
+ "sinex-client",
  "sinex-commands",
  "sinex-features",
+ "sinex-media",
  "sinex-model",
  "sinex-process",
  "sinex-protocol",
@@ -4846,10 +4893,13 @@ dependencies = [
  "signal-delivery",
  "signals",
  "sinex-analysis",
+ "sinex-analyze",
+ "sinex-client",
  "sinex-commands",
  "sinex-derivations",
  "sinex-features",
  "sinex-library",
+ "sinex-media",
  "sinex-model",
  "sinex-process",
  "sinex-protocol",
