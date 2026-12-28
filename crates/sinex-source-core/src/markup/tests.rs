@@ -51,3 +51,52 @@ fn markup_text_drops_literal_and_decoded_nul_across_pieces() {
         Some("ABC")
     );
 }
+
+#[devkit::test]
+fn named_references_expand_once_in_titles_and_streamed_markup() {
+    let source = "Caf&eacute; &mdash; &NotEqualTilde; &CounterClockwiseContourIntegral; &amp;lt;";
+    let expected = "Café — \u{2242}\u{338} ∳ &lt;";
+    assert_eq!(super::decode(source), expected);
+    let html = format!(
+        "<head><title>{source}</title></head><p>{source}</p>\
+         <script>&mdash;</script><style>&eacute;</style><p>&fjlig;</p>"
+    );
+    assert_eq!(
+        super::element_text(&html, "title").as_deref(),
+        Some(expected)
+    );
+    let body = format!("{expected}\nfj");
+    assert_eq!(super::html_text(&html), body);
+    for split in 0..=html.len() {
+        let mut reader = MarkupText::new(&["p"], &["head", "script", "style"]);
+        reader.feed(&html[..split]);
+        reader.feed(&html[split..]);
+        assert_eq!(reader.finish(), body, "split at byte {split}");
+    }
+}
+
+#[devkit::test]
+fn references_require_an_exact_name_and_semicolon() {
+    let input = "&notit; &mdash &unknown;&Eacute; &amp &bogus&mdash; &#xD800; &#1114112; &eacute";
+    let expected = "&notit; &mdash &unknown;É &amp &bogus— &#xD800; &#1114112; &eacute";
+    assert_eq!(super::decode(input), expected);
+    assert_eq!(super::html_text(input), expected);
+
+    let spaces = "a&nbsp;&emsp;&ensp;&thinsp;b";
+    assert_eq!(super::decode(spaces), "a    b");
+    assert_eq!(super::html_text(spaces), "a b");
+}
+
+#[devkit::test]
+fn streamed_references_keep_unbounded_padding_only_when_literal() {
+    let zeroes = "0".repeat(4096);
+    let source =
+        format!("&#{zeroes}65;&#X{zeroes}1F34B; &#x{zeroes}D800; &{zeroes};&amp; &#{zeroes}");
+    let expected = format!("A🍋 &#x{zeroes}D800; &{zeroes};& &#{zeroes}");
+    assert_eq!(super::decode(&source), expected);
+    let mut reader = MarkupText::new(&[], &[]);
+    for piece in source.as_bytes().chunks(17) {
+        reader.feed(std::str::from_utf8(piece).unwrap());
+    }
+    assert_eq!(reader.finish(), expected);
+}
