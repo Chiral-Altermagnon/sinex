@@ -416,9 +416,8 @@ fn a_one_shot_request_uses_one_thread() {
 
 #[devkit::test]
 fn unreachable_names_service_and_endpoint() {
-    let unused = TcpListener::bind("127.0.0.1:0").unwrap();
-    let tcp = format!("http://{}", unused.local_addr().unwrap());
-    drop(unused);
+    // A freed ephemeral port can belong to another test by the time it is asked.
+    let tcp = "http://127.0.0.1:1".to_owned();
     let root = tempfile::tempdir().unwrap();
     let unix = format!("unix:{}", root.path().join("missing.sock").display());
     for endpoint in [tcp, unix] {
@@ -605,6 +604,41 @@ fn mcp_failed_step_keeps_prior_output_and_reports_failure() {
         "prior result"
     );
     assert_eq!(steps[1]["outcome"]["error"]["kind"], "bad_request");
+}
+
+#[devkit::test]
+fn read_tool_preserves_the_save_request_in_its_mcp_refusal() {
+    let arguments = json!({"selection":"events", "steps":[{"verb":"save","name":"fixture"}]});
+    let reply = mcp_call(
+        "http://127.0.0.1:1",
+        "sinex_read",
+        json!({"arguments":arguments, "format":"json"}),
+    );
+    let result = &reply["result"];
+    assert_eq!(result["isError"], true, "{reply}");
+    let answer = &result["structuredContent"];
+    assert_eq!(answer["outcome"], "error");
+    let error = &answer["error"];
+    assert_eq!(error["kind"], "refused");
+    assert_eq!(
+        error["message"],
+        "rows with these arguments needs sinex_write"
+    );
+    assert_eq!(
+        error["hint"],
+        r#"call sinex_write with the same request For arguments and examples call sinex_read {"operation":"help","arguments":{"operation":"rows"}}"#
+    );
+    let corrected = &error["suggestion"]["request"];
+    assert_eq!(corrected["operation"], "rows");
+    assert_eq!(corrected["arguments"], arguments);
+    assert_eq!(corrected["format"], "json");
+    assert!(
+        corrected["request_id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty())
+    );
+    let text = result["content"][0]["text"].as_str().unwrap();
+    assert_eq!(serde_json::from_str::<Value>(text).unwrap(), *answer);
 }
 
 #[devkit::test]

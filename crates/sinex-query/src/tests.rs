@@ -154,12 +154,128 @@ fn table_with_filter_and_clauses() {
 }
 
 #[devkit::test]
-fn field_colon_value_means_equals() {
-    let query = q("events where source:terminal.*");
+fn a_star_in_a_source_name_needs_a_pattern_or_quotes() {
+    let text = "events where source:terminal.*";
+    let error = err(text);
+    assert_eq!(
+        error.suggestion(),
+        Some(r#"events where source ^ "terminal.""#)
+    );
+    q(error.suggestion().unwrap());
+    let recall = "recall mark 2 where source:terminal.*";
+    let error = template_err(recall);
+    assert_eq!(error.at, recall.find("source"));
+    assert_eq!(
+        error.suggestion(),
+        Some(r#"recall mark 2 where source ^ "terminal.""#)
+    );
+    parse_query(error.suggestion().unwrap());
+    let query = q(r#"events where source:"terminal.*""#);
     assert!(matches!(
         query.filter,
         Some(Expr::Compare { op: Op::Eq, rhs: Value::Text(ref g), .. }) if g == "terminal.*"
     ));
+}
+
+#[devkit::test]
+fn every_catalog_field_states_what_an_unquoted_star_does() {
+    use query_language::catalog::FieldKind as K;
+    let context = ctx();
+    let mut failures = Vec::new();
+    let mut payload = (0, 0);
+    for unit in &syntax::catalog(&context).units {
+        for field in &unit.fields {
+            let name = field.name.as_str();
+            // The other units offer the same paths, but refuse those their
+            // kinds do not declare, with a star or without one.
+            if name.starts_with("payload.") && unit.name != "events" {
+                continue;
+            }
+            for star in ["pre*", "pre*fix"] {
+                let input = format!("{} where {name}:{star}", unit.name);
+                let inner = star.trim_matches('*');
+                let middle = inner.contains('*');
+                let glob = Some(format!("glob({name}, \"{star}\") = true"));
+                let result = syntax::parse(&input, &context);
+                let suggestion = result.as_ref().err().and_then(|error| error.suggestion());
+                let ambiguous = result
+                    .as_ref()
+                    .is_err_and(|error| error.to_string().contains("is ambiguous"));
+                let expected = match &field.kind {
+                    _ if !field.values.is_empty() => {
+                        assert!(!ambiguous, "{input}");
+                        continue;
+                    }
+                    K::Text | K::Substring | K::Words if !middle => {
+                        Some(format!("{name} ~ \"{inner}\""))
+                    }
+                    K::Exact if !middle => Some(format!("{name} ^ \"{inner}\"")),
+                    K::Text | K::Substring | K::Words | K::Exact | K::Subtree | K::Reference => {
+                        glob
+                    }
+                    // Either answer is right for a payload path here. The
+                    // next test names paths of both sorts.
+                    K::Json if name.starts_with("payload.") => {
+                        if suggestion.is_some() {
+                            payload.0 += 1;
+                            glob
+                        } else {
+                            payload.1 += 1;
+                            None
+                        }
+                    }
+                    K::Json | K::List(_) => None,
+                    _ => {
+                        assert!(!ambiguous, "{input}");
+                        continue;
+                    }
+                }
+                .map(|predicate| format!("{} where {predicate}", unit.name));
+                if !ambiguous || suggestion != expected.as_deref() {
+                    failures.push(format!(
+                        "{input}: {ambiguous} {suggestion:?}, not {expected:?}"
+                    ));
+                } else if let Some(query) = &expected
+                    && let Err(why) = bind(query, &context)
+                {
+                    failures.push(format!("{input} -> {query}: {why}"));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    assert!(payload.0 > 0 && payload.1 > 0, "{payload:?}");
+}
+
+#[devkit::test]
+fn an_interval_state_is_not_the_record_state_of_its_event() {
+    for unit in ["intervals", "now"] {
+        q(&format!("{unit} where state = focused"));
+        q(&format!("{unit} where state:focused"));
+    }
+    assert!(
+        err("events where state:focused")
+            .to_string()
+            .contains("is one of")
+    );
+}
+
+#[devkit::test]
+fn a_payload_path_takes_a_pattern_where_every_kind_holds_text() {
+    let error = err("events where payload.cwd:feature*");
+    assert_eq!(
+        error.suggestion(),
+        Some(r#"events where glob(payload.cwd, "feature*") = true"#)
+    );
+    // A command is text in one kind and a list of words in another.
+    for path in ["payload.command", "payload.exit_code", "payload", "parents"] {
+        let error = err(&format!("events where {path}:feature*"));
+        assert!(
+            error.to_string().contains("is ambiguous"),
+            "{path}: {error}"
+        );
+        assert_eq!(error.suggestion(), None, "{path}");
+    }
 }
 
 #[devkit::test]
