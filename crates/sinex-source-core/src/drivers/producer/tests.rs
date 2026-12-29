@@ -66,7 +66,7 @@ async fn an_unacknowledged_batch_is_resent_with_uploaded_bytes() {
     let bytes = synthetic_bytes(3 * CHUNK_BYTES / 2);
     let file = dir.join("material");
     std::fs::write(&file, &bytes).unwrap();
-    let snapshots = Snapshots::new().unwrap();
+    let snapshots = Snapshots::default();
     let blob = snapshots.put_file(&file).unwrap();
     let material = sinex_model::MaterialId::new();
     let frames = vec![
@@ -141,6 +141,7 @@ async fn an_unacknowledged_batch_is_resent_with_uploaded_bytes() {
     .await
     .unwrap()
     .upload_bytes(Store::open(&dir.join("store")).unwrap());
+    let mut pending = UnacknowledgedFrames::load(&state, "b").unwrap().unwrap();
     let (position, recovered) = producer.position("b", &state, &store).await.unwrap();
     assert!(recovered);
     assert_eq!(position.cursor, json!({"segment": 7}));
@@ -161,6 +162,19 @@ async fn an_unacknowledged_batch_is_resent_with_uploaded_bytes() {
     };
     assert!(matches!(&received_frames[4], Ingress::Material { .. }));
     assert_eq!(received_frames[5].frame(), "b/events");
+
+    // A stop after the last acknowledgment, before the position rename: the
+    // journal survives as last saved, naming the material by its second
+    // attempt, but neither copy of the material need survive. The recorded
+    // material receipt must suffice even on a retry on the same connection.
+    pending.frames[0] = received_frames[4].clone();
+    std::fs::remove_file(file).unwrap();
+    std::fs::remove_file(Position::path(&state, "b")).unwrap();
+    pending.save(&state, "b").unwrap();
+    let (recovered, resent) = producer.position("b", &state, &store).await.unwrap();
+    assert!(resent);
+    assert_eq!(recovered.cursor, position.cursor);
+    assert!(UnacknowledgedFrames::load(&state, "b").unwrap().is_none());
 
     // A frame too big for one message is stored, uploaded and named.
     received.lock().unwrap().clear();
@@ -1232,13 +1246,30 @@ async fn missing_spool_needs_verified_stored_material_bytes() {
     shortened.truncate(offset as usize);
     shortened.extend_from_slice(bytes);
     std::fs::write(&path, shortened).unwrap();
+    let without_copy = tempfile::tempdir().unwrap();
     assert!(matches!(
-        producer.rebuild(&frame, &ranges, &store),
+        producer.rebuild(&frame, &ranges, &Store::open(without_copy.path()).unwrap()),
         Err(Error::Refused {
             kind: FrameRefusal::Bytes,
             ..
         })
     ));
+    // A copy that cannot be read for now is not a missing one.
+    use std::os::unix::fs::PermissionsExt;
+    let copy = frame_bytes::directory(&store.0, "stored", frame.frame())
+        .join(blob.strip_prefix("blake3:").unwrap());
+    let mode = |mode| {
+        std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    mode(0o000);
+    assert!(matches!(
+        producer.rebuild(&frame, &ranges, &store),
+        Err(Error::Local(_))
+    ));
+    mode(0o600);
+    // A power loss can cut the spool after the synced copy was made. The copy
+    // serves then, and also once the segment is gone.
+    assert!(producer.rebuild(&frame, &ranges, &store).is_ok());
     std::fs::remove_file(&path).unwrap();
     assert!(producer.rebuild(&frame, &ranges, &store).is_ok());
     let stored = frame_bytes::directory(&store.0, "stored", frame.frame())
@@ -1360,7 +1391,7 @@ async fn local_material_is_one_frame() {
     let received = standin(&nats, &subjects, "local").await;
     let root = tempfile::tempdir().unwrap();
     let store = Store::open(root.path()).unwrap();
-    let snapshots = Snapshots::new().unwrap();
+    let snapshots = Snapshots::default();
     let bytes = synthetic_bytes(3 * CHUNK_BYTES);
     let source = root.path().join("input");
     std::fs::write(&source, &bytes).unwrap();
