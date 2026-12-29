@@ -95,7 +95,9 @@ impl World {
             connection,
             queues,
             Arc::new(Keys::new(
-                &crate::derivation_runner::Catalog::declared().keyed,
+                &crate::derivation_runner::Catalog::declared(&Default::default())
+                    .unwrap()
+                    .keyed,
                 sinex_model::time_settings::TimeSettings::new("Europe/Warsaw", 4, 0)
                     .expect("fixture day setting"),
             )),
@@ -320,12 +322,15 @@ async fn gaps_are_where_coverage_does_not_reach(db: devkit::pg::TestDatabase) {
     let mut conn = w.conn().await;
     let settings = Settings::operator_default();
     let day = |d: &str| parse_day(d).unwrap();
+    // The sample ends one microsecond after 08:00. At 09:00 the
+    // hourly poll is still on time and only the uncovered spans show.
     let all = gaps(
         &mut conn,
         &settings.time_settings,
         None,
         day("2026-09-14"),
         day("2026-09-16"),
+        "2026-09-15T09:00:00Z".parse().unwrap(),
     )
     .await
     .unwrap()
@@ -356,12 +361,34 @@ async fn gaps_are_where_coverage_does_not_reach(db: devkit::pg::TestDatabase) {
         Some("2026-09-17T02:00:00Z"),
         "a coverage reading does not show temporal coverage of its own observer"
     );
+    // Once late, the same hole has a cause after the missed deadline.
+    // The uncovered prefix and the open stall must not overlap.
+    let late = gaps(
+        &mut conn,
+        &settings.time_settings,
+        Some(&["code.git".to_owned()]),
+        day("2026-09-14"),
+        day("2026-09-16"),
+        "2026-09-16T12:00:00Z".parse().unwrap(),
+    )
+    .await
+    .unwrap()
+    .gaps;
+    assert_eq!(late.len(), 3, "{late:#?}");
+    assert_eq!(late[0].from, all[0].from);
+    assert_eq!(late[0].to, all[0].to);
+    assert_eq!(late[1].from, all[1].from);
+    assert_eq!(late[1].to, late[2].from);
+    assert_eq!(late[2].from.as_deref(), Some("2026-09-15T09:00:00.000002Z"));
+    assert_eq!(late[2].reason.as_deref(), Some("stalled"));
+    assert!(late[2].to.is_none());
     let unknown = gaps(
         &mut conn,
         &settings.time_settings,
         Some(&["desktop.hyprland".to_owned()]),
         day("2026-09-14"),
         day("2026-09-14"),
+        context().now,
     )
     .await
     .unwrap()
@@ -376,6 +403,7 @@ async fn gaps_are_where_coverage_does_not_reach(db: devkit::pg::TestDatabase) {
         Some(&["shell.history".to_owned()]),
         day("2026-09-14"),
         day("2026-09-14"),
+        context().now,
     )
     .await
     .unwrap()
@@ -443,6 +471,7 @@ async fn gaps_report_a_recorded_capture_gap_with_its_bounds(db: devkit::pg::Test
         Some(&["desktop.hyprland".to_owned()]),
         day,
         day,
+        context().now,
     )
     .await
     .unwrap()

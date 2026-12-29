@@ -323,7 +323,7 @@ enum SameFile<'a> {
     /// so the check of those bytes is carried on from the last look and they
     /// are read again only by a new reader or in a new file. A segment cut or
     /// changed in place, which capture never does, leaves no gap.
-    Content(&'a mut Option<SpoolRead>),
+    Content(&'a mut Option<SpoolRead>, bool),
     /// Nothing: the record the cursor rests at is gone, so the file is read
     /// as a new revision.
     Rewritten,
@@ -539,12 +539,13 @@ impl AppendFile {
         read: &mut Option<SpoolRead>,
         access: &InputAccess,
         eof: Framer,
+        closed: bool,
     ) -> Result<Acquired, DriverError> {
         self.read(
             cursor,
             &mut AppendState::default(),
             PART,
-            SameFile::Content(read),
+            SameFile::Content(read, closed),
             access,
             eof,
         )
@@ -560,12 +561,7 @@ impl AppendFile {
         access: &InputAccess,
         eof: Framer,
     ) -> Result<Acquired, DriverError> {
-        let previous: Cursor = if cursor.is_null() {
-            Cursor::default()
-        } else {
-            serde_json::from_value(cursor.clone())
-                .map_err(|e| DriverError::Cursor(e.to_string()))?
-        };
+        let previous: Cursor = super::decode_cursor(cursor)?;
         if previous.unrecorded_rewrite.is_some_and(|kind| {
             !matches!(
                 kind,
@@ -587,19 +583,11 @@ impl AppendFile {
         {
             Ok(f) => f,
             Err(e) => {
-                return Ok(Acquired {
-                    memory: None,
-                    input: self.input(),
-                    observation: ObservationFacts {
-                        unavailable: Some(format!("{}: {e}", self.path.display())),
-                        changed: false,
-                        observed_at: Some(sinex_model::Timestamp::now()),
-                        ..Default::default()
-                    },
-                    revision: RevisionChange::Same,
-                    material: None,
-                    cursor_without_material: cursor.clone(),
-                });
+                return Ok(Acquired::unavailable(
+                    self.input(),
+                    cursor,
+                    format!("{}: {e}", self.path.display()),
+                ));
             }
         };
         let size = facts.size.unwrap_or(0);
@@ -607,25 +595,28 @@ impl AppendFile {
         let ctime = facts.ctime_ns.unwrap_or(0);
         let inode = facts.inode.unwrap_or(0);
         let looked = facts.observed_at.map_or(0, |t| t.unix_ns());
-        if previous.size == size
-            && previous.mtime_ns == mtime
-            && previous.ctime_ns == ctime
+        // A crash can discard bytes already committed. The reader can
+        // poll before capture opens its successor. Neither poll may replay
+        // the surviving prefix. Check a replacement inode as usual.
+        let exhausted = matches!(same, SameFile::Content(_, closed)
+            if size < previous.offset || (closed && size == previous.offset));
+        if !cursor.is_null()
             && previous.inode == inode
-            && previous.offset <= size
-            && previous.looked_ns >= mtime.max(ctime) + RACY_NS
-            && !cursor.is_null()
+            && (exhausted
+                || (previous.size == size
+                    && previous.mtime_ns == mtime
+                    && previous.ctime_ns == ctime
+                    && previous.offset <= size
+                    && previous.looked_ns >= mtime.max(ctime) + RACY_NS))
         {
-            return Ok(Acquired {
-                memory: None,
-                input: self.input(),
-                observation: ObservationFacts {
+            return Ok(Acquired::without_material(
+                self.input(),
+                ObservationFacts {
                     changed: false,
                     ..facts
                 },
-                revision: RevisionChange::Same,
-                material: None,
-                cursor_without_material: cursor.clone(),
-            });
+                cursor.clone(),
+            ));
         }
         // A waiting history is checked by content even when the file was
         // replaced: a writer that rewrites the whole file (bash without
@@ -634,13 +625,13 @@ impl AppendFile {
         let kept = if !cursor.is_null()
             && match same {
                 SameFile::Inode => previous.inode == inode || previous.history_waits,
-                SameFile::Content(_) => true,
+                SameFile::Content(..) => true,
                 SameFile::Rewritten => false,
             }
             && previous.offset <= size
         {
             let carried = match &mut same {
-                SameFile::Content(read) => read
+                SameFile::Content(read, _) => read
                     .take()
                     .filter(|read| read.inode == inode && read.offset == previous.offset),
                 _ => None,
@@ -650,7 +641,7 @@ impl AppendFile {
                 None => Prefix::read(&mut file, previous.offset)?,
             };
             let unchanged = Some(prefix.digest()) == previous.window;
-            if let SameFile::Content(read) = &mut same
+            if let SameFile::Content(read, _) = &mut same
                 && unchanged
             {
                 **read = Some(SpoolRead {
@@ -669,14 +660,11 @@ impl AppendFile {
             // revision mixes them with whatever was added since: follow the
             // new revision from its end, leaving all of it waiting.
             drop(file);
-            return Ok(Acquired {
-                memory: None,
-                input: self.input(),
-                observation: facts,
-                revision: RevisionChange::Same,
-                material: None,
-                cursor_without_material: self.follow(access)?,
-            });
+            return Ok(Acquired::without_material(
+                self.input(),
+                facts,
+                self.follow(access)?,
+            ));
         }
         let (start, revision) = if cursor.is_null() {
             (0, RevisionChange::Appended)
@@ -743,7 +731,7 @@ impl AppendFile {
                 || after.ctime_ns != facts.ctime_ns;
             let racy = looked < mtime.max(ctime) + RACY_NS;
             let stable = same_file
-                && if matches!(same, SameFile::Content(_)) {
+                && if matches!(same, SameFile::Content(..)) {
                     after.size >= Some(start + consumed as u64)
                 } else if changed || racy {
                     let expected = if start > 0 {
@@ -758,18 +746,15 @@ impl AppendFile {
                     true
                 };
             if !stable {
-                return Ok(Acquired {
-                    memory: None,
-                    input: self.input(),
-                    observation: ObservationFacts {
+                return Ok(Acquired::without_material(
+                    self.input(),
+                    ObservationFacts {
                         unavailable: Some("the file changed while it was read".into()),
                         changed: false,
                         ..facts
                     },
-                    revision: RevisionChange::Same,
-                    material: None,
-                    cursor_without_material: cursor.clone(),
-                });
+                    cursor.clone(),
+                ));
             }
         }
         let read_to_end = start + consumed as u64 == size || want >= available;
@@ -785,13 +770,10 @@ impl AppendFile {
                     if records.len() == 1 {
                         // Nothing but the record already read: the file may
                         // hold the start of a line that is not complete yet.
-                        return Ok(Acquired {
-                            memory: None,
-                            input: self.input(),
-                            observation: facts,
-                            revision: RevisionChange::Same,
-                            material: None,
-                            cursor_without_material: serde_json::to_value(Cursor {
+                        return Ok(Acquired::without_material(
+                            self.input(),
+                            facts,
+                            serde_json::to_value(Cursor {
                                 size,
                                 mtime_ns: mtime,
                                 ctime_ns: ctime,
@@ -800,7 +782,7 @@ impl AppendFile {
                                 ..previous
                             })
                             .expect("cursor serializes"),
-                        });
+                        ));
                     }
                     // Unchanged and no longer last: its reading stands, and
                     // the new material begins after it.
@@ -872,18 +854,14 @@ impl AppendFile {
                 && previous.size == size
                 && previous.mtime_ns == mtime
                 && previous.inode == inode;
-            return Ok(Acquired {
-                memory: None,
-                input: self.input(),
-                observation: ObservationFacts {
+            return Ok(Acquired::without_material(
+                self.input(),
+                ObservationFacts {
                     changed: !same_file,
                     ..facts
                 },
-                revision: RevisionChange::Same,
-                material: None,
-                cursor_without_material: serde_json::to_value(unchanged)
-                    .expect("cursor serializes"),
-            });
+                serde_json::to_value(unchanged).expect("cursor serializes"),
+            ));
         }
         data.truncate(consumed);
         let part_index = if base.material.is_some() {
@@ -979,7 +957,7 @@ impl AppendFile {
             Some(prefix) if start > 0 => prefix,
             _ => Prefix::empty(),
         };
-        if let SameFile::Content(read) = same {
+        if let SameFile::Content(read, _) = same {
             let mut prefix = prefix.clone();
             prefix.0.update(&bytes);
             *read = Some(SpoolRead {
@@ -1053,7 +1031,7 @@ impl AppendFile {
                 previous_part,
                 reading_order: super::reading_order(&manifest),
                 manifest,
-                cursor_at: Box::new({
+                cursor_at: std::sync::Arc::new({
                     let cursor = cursor_at;
                     move |end| Ok(cursor(end))
                 }),

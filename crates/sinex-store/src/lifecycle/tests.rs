@@ -7,8 +7,9 @@
 //! status cascades, and as-of reads return the live set of each position.
 use super::*;
 use crate::admission::{KeyInput, NoDerivations};
-use crate::{AdmissionContext, ComputedKey, DerivedScope, Outcome, ReadMark};
+use crate::{AdmissionContext, Outcome};
 use serde_json::{Value, json};
+use sinex_model::batch::{ComputedKey, DerivedScope, ReadMark};
 use sinex_model::event_types::CommandExecuted;
 use sinex_model::lifecycle::{Act, MaterialStatus, Scope};
 use sinex_model::{
@@ -142,8 +143,7 @@ fn aggregate(derivation: &str, key: Value, dirty_seq: i64, output: Event) -> Bat
                 }],
                 read: ReadMark::default(),
                 replaces_at_most: None,
-            }
-            .to_value(),
+            },
         },
         records: vec![RecordOutcome::Events {
             location: None,
@@ -1002,7 +1002,7 @@ async fn no_dead_parents(db: devkit::pg::TestDatabase) {
     let other = reading("dead", 4, 4, MaterialId::new(), 0);
     admit(&mut conn, &batch(vec![input.clone(), other.clone()])).await;
     let position = crate::query::current_seq(&mut conn).await.unwrap();
-    let read = ReadMark::now(&mut conn).await.unwrap();
+    let read = crate::admission::read_mark(&mut conn).await.unwrap();
     operate(&mut conn, Act::Archive, events(&[&input]), 16).await;
     let dropped = derived("dead.derived", 5, &[&input]);
     let kept = derived("dead.derived", 6, &[&other]);
@@ -1017,8 +1017,7 @@ async fn no_dead_parents(db: devkit::pg::TestDatabase) {
                     position,
                     after: None,
                     read,
-                }
-                .to_value(),
+                },
             },
             records: vec![RecordOutcome::Events {
                 location: None,
@@ -1067,6 +1066,10 @@ async fn archive_material_archives_readings(db: devkit::pg::TestDatabase) {
         panic!("{ended:?}");
     };
     assert_eq!(counts.materials, 1);
+    assert!(matches!(
+        operate(&mut conn, Act::Archive, scope.clone(), 1).await,
+        Ended::Ok { counts, .. } if counts == Counts::default()
+    ));
     for event in [&a, &b, &child] {
         assert_eq!(state(&mut conn, event).await, "archived");
     }
@@ -1102,6 +1105,10 @@ async fn archive_material_archives_readings(db: devkit::pg::TestDatabase) {
         .await
         .unwrap();
     assert_eq!(status, "live");
+    assert!(matches!(
+        operate(&mut conn, Act::Restore, scope, 1).await,
+        Ended::Ok { counts, .. } if counts == Counts::default()
+    ));
     assert_state_order(&mut conn).await;
 }
 
@@ -1209,6 +1216,7 @@ async fn replay(
             events: readings.to_vec(),
         }],
         archive: vec![ArchiveRequest::Replay {
+            offsets: None..None,
             failed_records: vec![],
             scope: ReplayScope {
                 materials: vec![material],
@@ -2082,7 +2090,7 @@ mod status_readings;
 /// page that ends inside that position must resume inside it, not after it.
 #[devkit::test]
 async fn per_event_paging_resumes_inside_one_restore_position(db: devkit::pg::TestDatabase) {
-    use crate::derivations::{Cursor, after_seq};
+    use crate::derivations::{Cursor, InputStream, behind};
     let mut conn = context(&db).await;
     let readings: Vec<Event> = (1..=5)
         .map(|key| reading("restored", key, key, MaterialId::new(), 0))
@@ -2102,12 +2110,26 @@ async fn per_event_paging_resumes_inside_one_restore_position(db: devkit::pg::Te
 
     let kinds = vec!["command.executed".to_owned()];
     let expected: BTreeSet<_> = readings.iter().map(|e| e.id.0).collect();
+    // A trial enumerates admissions once. Progress inside a restore still
+    // distinguishes the restored inputs production has yet to visit.
+    let live = InputStream::Admissions
+        .page(&mut conn, &kinds, Cursor::default(), 100, i64::MAX)
+        .await
+        .unwrap();
+    assert_eq!(live.len(), expected.len());
+    assert_eq!(
+        live.iter()
+            .map(|row| row.event.id.0)
+            .collect::<BTreeSet<_>>(),
+        expected
+    );
     // A page ends at its row limit or, with a one-byte budget, after each row.
     for (rows, bytes) in [(2, i64::MAX), (1000, 1)] {
         let mut cursor = Cursor::through(before_restore);
         let mut seen = BTreeSet::new();
         loop {
-            let page = after_seq(&mut conn, &kinds, cursor, rows, bytes)
+            let page = InputStream::Changes
+                .page(&mut conn, &kinds, cursor, rows, bytes)
                 .await
                 .unwrap();
             let Some(last) = page.last() else { break };
@@ -2119,6 +2141,14 @@ async fn per_event_paging_resumes_inside_one_restore_position(db: devkit::pg::Te
                     row.event.id.0
                 );
             }
+            let remaining = behind(&mut conn, cursor, &live).await.unwrap();
+            assert_eq!(
+                remaining,
+                expected
+                    .difference(&seen)
+                    .copied()
+                    .collect::<std::collections::HashSet<_>>()
+            );
         }
         assert_eq!(seen, expected, "rows {rows}, bytes {bytes}");
     }
@@ -2144,8 +2174,7 @@ async fn per_event_cursor_saves_inside_a_position(db: devkit::pg::TestDatabase) 
                 position,
                 after,
                 read: ReadMark::default(),
-            }
-            .to_value(),
+            },
         },
         records: vec![RecordOutcome::Events {
             location: None,

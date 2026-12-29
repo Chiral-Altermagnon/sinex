@@ -9,6 +9,7 @@ mod outlets;
 use crate::api::Api;
 use crate::writer::WriteError;
 pub(crate) use config::Config;
+use sinex_model::batch::ReadMark;
 use sinex_model::event_types::signal::{
     DeliveryRecorded, OutcomeRecorded, ReportReceived, SignalRecord,
 };
@@ -209,12 +210,6 @@ async fn step(
     clock: impl FnOnce() -> Timestamp,
 ) -> Result<Step> {
     let (api, config, calendar) = (host.api, host.config, host.calendar);
-    let _serial: crate::writer::WatchTurn = api
-        .writer
-        .as_ref()
-        .ok_or_else(|| Error::not_configured("watches require the writer"))?
-        .lock_watches()
-        .await;
     let mut conn = api.reads.acquire().await?;
     let now = clock();
     let (revision, mut state) = load(host, &mut conn, now).await?;
@@ -262,7 +257,7 @@ async fn step(
             incomplete: false,
         });
     }
-    let read_mark = sinex_store::ReadMark::now(&mut tx).await?;
+    let read_mark = sinex_store::admission::read_mark(&mut tx).await?;
     let due_sources = if reselect {
         BTreeSet::new()
     } else {
@@ -301,26 +296,30 @@ async fn step(
     } else {
         state.evaluator.resume(at, calendar, &mut state.host)
     }?;
+    let inputs = watch_inputs(&output.deliveries);
     let (deliveries, mut records) = record_output(config, &mut state, output, read_mark, now)?;
     state
         .cancelled
         .extend(changed_basis(&mut conn, &deliveries).await?);
     let deliveries = cancel(&mut state, deliveries, &mut records, now)?;
+    // Never claim a later writer position. The next step must still see
+    // everything that committed during evaluation, even on a busy replay.
+    state.observed_seq = seq;
     let commit = Commit {
         host: api.host.clone(),
         class: Class::Guarded,
         deliveries: (!deliveries.is_empty()).then_some(Deliveries {
+            inputs,
             run: host.run,
             events: deliveries,
         }),
         expected_revision: revision,
-        observed_seq: Some(seq),
         checkpoint: state,
     };
     // A conflicting commit retries the step. A basis that changed after the
     // check above is found by the next step's check and cancelled there, so
     // the same frozen inputs are never retried twice.
-    match persist(api, &mut conn, records, commit, now, &_serial).await {
+    match persist(api, &mut conn, records, commit, now).await {
         Ok(()) => {
             // A stale write keeps the deadlines from the last accepted read.
             if reselect {
@@ -395,6 +394,26 @@ async fn absorb_reports(
     Ok(())
 }
 
+/// A new same-name rule can override a shipped watch. Disk and source
+/// warnings can also recover without archiving the original measurement.
+fn watch_inputs(deliveries: &[::signals::Delivery]) -> sinex_store::signals::WatchInputs {
+    let mut inputs = sinex_store::signals::WatchInputs::default();
+    for delivery in deliveries {
+        let fired = &delivery.fired;
+        let rule = &fired.trigger.rule;
+        if rule.product == PRODUCT {
+            inputs.rules.push(fired.rule_name.clone());
+            let names = fired.basis.iter().map(|row| row.occurrence.id.clone());
+            if rule.id.starts_with("source/") {
+                inputs.sources.extend(names);
+            } else if rule.id.starts_with("storage/") {
+                inputs.filesystems.extend(names);
+            }
+        }
+    }
+    inputs
+}
+
 /// Turn one advance's output into events and outlet work: a derived
 /// delivery event per delivery, an outcome record per outcome, and the
 /// notices, clears, values and actions the outlets still owe.
@@ -403,12 +422,9 @@ fn record_output(
     config: &Config,
     state: &mut Checkpoint,
     output: ::signals::AdvanceOutput,
-    read_mark: sinex_store::ReadMark,
+    read_mark: ReadMark,
     now: Timestamp,
-) -> Result<(
-    Vec<(sinex_model::Event, sinex_store::ReadMark)>,
-    Vec<SignalRecord>,
-)> {
+) -> Result<(Vec<(sinex_model::Event, ReadMark)>, Vec<SignalRecord>)> {
     let mut deliveries = Vec::new();
     let mut records = Vec::new();
     let desktop = config.notifications.is_some();
@@ -430,7 +446,7 @@ fn record_output(
         };
         // Strip private inputs before building the event, keeping an open
         // delivery or constructing any outlet. Forwarded evidence is opaque.
-        let mut oldest: Option<sinex_store::ReadMark> = None;
+        let mut oldest: Option<ReadMark> = None;
         if own.is_some() {
             for row in &mut delivery.fired.basis {
                 let Evidence { result, inputs } = serde_json::from_value(row.evidence.take())?;
@@ -591,15 +607,15 @@ fn record_output(
 /// were selected.
 async fn changed_basis(
     conn: &mut sqlx::PgConnection,
-    deliveries: &[(sinex_model::Event, sinex_store::ReadMark)],
+    deliveries: &[(sinex_model::Event, ReadMark)],
 ) -> Result<BTreeSet<String>> {
     let mut changed = BTreeSet::new();
-    for (event, read) in deliveries {
+    for (event, _) in deliveries {
         let parents: Vec<uuid::Uuid> = match &event.origin {
             sinex_model::Origin::Derived { parents } => parents.iter().map(|id| id.0).collect(),
             sinex_model::Origin::Record { .. } => Vec::new(),
         };
-        if !read.holds(conn, &parents).await? {
+        if !sinex_store::admission::readings_live(conn, &parents).await? {
             changed.insert(delivery_id(event)?);
         }
     }
@@ -617,10 +633,10 @@ fn delivery_id(event: &sinex_model::Event) -> Result<String> {
 /// checkpoint makes the next step read the rules again before retraction.
 fn cancel(
     state: &mut Checkpoint,
-    deliveries: Vec<(sinex_model::Event, sinex_store::ReadMark)>,
+    deliveries: Vec<(sinex_model::Event, ReadMark)>,
     records: &mut Vec<SignalRecord>,
     now: Timestamp,
-) -> Result<Vec<(sinex_model::Event, sinex_store::ReadMark)>> {
+) -> Result<Vec<(sinex_model::Event, ReadMark)>> {
     if state.cancelled.is_empty() {
         return Ok(deliveries);
     }
@@ -678,7 +694,6 @@ async fn persist(
     records: Vec<SignalRecord>,
     mut commit: Commit,
     at: Timestamp,
-    turn: &crate::writer::WatchTurn,
 ) -> Result<()> {
     drop_begun_notices(&mut commit.checkpoint);
     let writer = api
@@ -686,10 +701,10 @@ async fn persist(
         .as_ref()
         .ok_or_else(|| Error::not_configured("watches require the writer"))?;
     if records.is_empty() {
-        writer.submit_signals(turn, None, commit, None).await?;
+        writer.submit_signals(None, Box::new(commit), None).await?;
         return Ok(());
     }
-    crate::submit::request_checkpoint(
+    crate::submit::request(
         conn,
         writer,
         &api.blobs,
@@ -697,58 +712,53 @@ async fn persist(
         &format!("signals.host:{}", api.host),
         &api.host,
         sinex_sources::sources::signals::material(&records, "sinexd", "host", &api.host, at),
-        commit,
-        turn,
+        crate::submit::Admission::Signals(Box::new(commit)),
     )
     .await?;
     Ok(())
 }
 
-/// Persist one desktop deliverer update: its state, and the outcomes its
-/// receipts append to their deliveries.
-async fn persist_update(host: &Host<'_>, update: delivery::NotificationUpdate) -> Result<()> {
+/// A missing outbox entry needs no write. An empty record list still
+/// commits the checkpoint under the revision that was read.
+async fn update_outlet(
+    host: &Host<'_>,
+    change: impl FnOnce(&mut Checkpoint, Timestamp) -> Result<Option<Vec<SignalRecord>>>,
+) -> Result<bool> {
     let api = host.api;
-    let _serial: crate::writer::WatchTurn = api
-        .writer
-        .as_ref()
-        .ok_or_else(|| Error::not_configured("watches require the writer"))?
-        .lock_watches()
-        .await;
     let mut conn = api.reads.acquire().await?;
     let at = Timestamp::now();
-    let (revision, mut state) = load(host, &mut conn, at).await?;
-    state.notifications = update.state;
-    let now = millis(at)?;
-    // Desktop acts are the operator's acts through the host policy: a snooze
-    // holds the notice again and its end wakes the deliverer. They reach only
-    // notices already shown, so they dispatch nothing new here.
-    let records = update
-        .receipts
-        .iter()
-        .flat_map(|receipt| state.host.apply_receipt(receipt, now).outcomes)
-        .map(|record| {
-            Ok(outcome(
-                &record.delivery,
-                record.outcome,
-                timestamp(record.at)?,
-            ))
-        })
-        .collect::<Result<_>>()?;
-    persist(
-        api,
-        &mut conn,
-        records,
-        Commit {
-            host: api.host.clone(),
-            class: Class::Guarded,
-            deliveries: None,
-            expected_revision: revision,
-            observed_seq: None,
-            checkpoint: state,
-        },
-        at,
-        &_serial,
-    )
+    let (expected_revision, mut checkpoint) = load(host, &mut conn, at).await?;
+    let Some(records) = change(&mut checkpoint, at)? else {
+        return Ok(false);
+    };
+    let commit = Commit {
+        host: api.host.clone(),
+        class: Class::Guarded,
+        deliveries: None,
+        expected_revision,
+        checkpoint,
+    };
+    persist(api, &mut conn, records, commit, at).await?;
+    Ok(true)
+}
+
+async fn persist_update(host: &Host<'_>, update: delivery::NotificationUpdate) -> Result<()> {
+    update_outlet(host, |state, at| {
+        state.notifications = update.state;
+        let now = millis(at)?;
+        // A snooze holds the notice again. Its end wakes the deliverer.
+        let mut records = Vec::new();
+        for receipt in &update.receipts {
+            for record in state.host.apply_receipt(receipt, now).outcomes {
+                records.push(outcome(
+                    &record.delivery,
+                    record.outcome,
+                    timestamp(record.at)?,
+                ));
+            }
+        }
+        Ok(Some(records))
+    })
     .await?;
     // The commit survives cancellation of its waiter.
     update.persisted.send(()).ok();
@@ -788,7 +798,10 @@ async fn dispatch(
                         request.starts_with("show ") && request.split(' ').nth(1) == Some(&id)
                     })
                 {
-                    forget(host, &id).await?;
+                    update_outlet(host, |state, _| {
+                        Ok(state.outbox.remove(&id).map(|_| vec![]))
+                    })
+                    .await?;
                     continue;
                 }
                 if requested.insert(format!("clear {id}")) {
@@ -810,38 +823,6 @@ async fn dispatch(
     Ok(())
 }
 
-/// Drop an outbox entry that owes nothing any more.
-async fn forget(host: &Host<'_>, id: &str) -> Result<()> {
-    let api = host.api;
-    let _serial: crate::writer::WatchTurn = api
-        .writer
-        .as_ref()
-        .ok_or_else(|| Error::not_configured("watches require the writer"))?
-        .lock_watches()
-        .await;
-    let mut conn = api.reads.acquire().await?;
-    let (revision, mut state) = load(host, &mut conn, Timestamp::now()).await?;
-    if state.outbox.remove(id).is_none() {
-        return Ok(());
-    }
-    persist(
-        api,
-        &mut conn,
-        vec![],
-        Commit {
-            host: api.host.clone(),
-            class: Class::Guarded,
-            deliveries: None,
-            expected_revision: revision,
-            observed_seq: None,
-            checkpoint: state,
-        },
-        Timestamp::now(),
-        &_serial,
-    )
-    .await
-}
-
 /// Record one outlet attempt for a value or action. The first record, the
 /// unknown before the effect, also removes it from the outbox; it returns
 /// false when another step already took it.
@@ -850,36 +831,17 @@ async fn record_effect(
     id: &str,
     result: ::signals::AttemptResult,
 ) -> Result<bool> {
-    let api = host.api;
-    let _serial: crate::writer::WatchTurn = api
-        .writer
-        .as_ref()
-        .ok_or_else(|| Error::not_configured("watches require the writer"))?
-        .lock_watches()
-        .await;
-    let mut conn = api.reads.acquire().await?;
-    let at = Timestamp::now();
-    let (revision, mut state) = load(host, &mut conn, at).await?;
-    if result == ::signals::AttemptResult::Unknown && state.outbox.remove(id).is_none() {
-        return Ok(false);
-    }
-    persist(
-        api,
-        &mut conn,
-        vec![outcome(id, ::signals::Outcome::Attempt { result }, at)],
-        Commit {
-            host: api.host.clone(),
-            class: Class::Guarded,
-            deliveries: None,
-            expected_revision: revision,
-            observed_seq: None,
-            checkpoint: state,
-        },
-        at,
-        &_serial,
-    )
-    .await?;
-    Ok(true)
+    update_outlet(host, |state, at| {
+        if result == ::signals::AttemptResult::Unknown && state.outbox.remove(id).is_none() {
+            return Ok(None);
+        }
+        Ok(Some(vec![outcome(
+            id,
+            ::signals::Outcome::Attempt { result },
+            at,
+        )]))
+    })
+    .await
 }
 
 async fn wait_until(due: Option<i64>) {

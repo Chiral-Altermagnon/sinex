@@ -28,6 +28,7 @@ async fn replay(w: &World, event: &Event) -> Event {
                     events: vec![again.clone()],
                 }],
                 archive: vec![ArchiveRequest::Replay {
+                    offsets: None..None,
                     scope: sinex_model::ReplayScope {
                         materials: vec![location.material],
                         ..Default::default()
@@ -92,8 +93,7 @@ async fn a_key_computed_from_an_input_archived_meanwhile_is_computed_again(
                         }],
                         read: Default::default(),
                         replaces_at_most: None,
-                    }
-                    .to_value(),
+                    },
                 },
                 records: vec![RecordOutcome::Events {
                     location: None,
@@ -172,8 +172,7 @@ async fn a_per_event_output_of_an_input_archived_meanwhile_is_dropped(
                         position,
                         after: None,
                         read: Default::default(),
-                    }
-                    .to_value(),
+                    },
                 },
                 records: vec![RecordOutcome::Events {
                     location: None,

@@ -94,25 +94,8 @@ async fn spooled_publisher_position_belongs_to_the_current_confirmed_stream(
         written
     );
     drop(writer);
-    let mut lines = Vec::new();
-    for entry in std::fs::read_dir(dir.path()).unwrap() {
-        let text = std::fs::read_to_string(entry.unwrap().path()).unwrap();
-        lines.extend(text.lines().map(str::to_owned));
-    }
-    assert_eq!(lines.len(), 3 * written);
-    let samples: Vec<Sample> = lines
-        .iter()
-        .map(|l| {
-            let record: serde_json::Map<String, serde_json::Value> =
-                serde_json::from_str(l).unwrap();
-            let (_, bytes) = sinex_source_core::drivers::live_stream::received(&record).unwrap();
-            serde_json::from_slice(&bytes).unwrap()
-        })
-        .collect();
-    for round in samples.chunks(written) {
-        let parts: Vec<_> = round.iter().map(|s| s.component.as_str()).collect();
-        assert_eq!(parts, ["writer", "publisher", "search index"]);
-    }
+    let samples = read_samples(dir.path());
+    assert_eq!(samples.len(), 3 * written);
     let publishers: Vec<_> = samples
         .iter()
         .filter(|s| s.component == "publisher")
@@ -188,17 +171,22 @@ async fn sampling_reconnects_after_its_database_connection_dies(db: devkit::pg::
         3
     );
     drop(writer);
-    let count: usize = std::fs::read_dir(dir.path())
+    assert_eq!(read_samples(dir.path()).len(), 6);
+}
+
+// Read all indexed records, including rotated segments. A reconnect must
+// never leave a partial sample or duplicate a component.
+fn read_samples(dir: &std::path::Path) -> Vec<Sample> {
+    use sinex_source_core::drivers::live_stream::{segment_records, segments};
+    let samples: Vec<Sample> = segments(dir)
         .unwrap()
-        .map(|entry| {
-            std::fs::read_to_string(entry.unwrap().path())
-                .unwrap()
-                .lines()
-                .count()
-        })
-        .sum();
-    assert_eq!(
-        count, 6,
-        "the failed read wrote no partial snapshot or duplicate lines"
-    );
+        .into_iter()
+        .flat_map(|index| segment_records(dir, index).unwrap())
+        .map(|record| serde_json::from_slice(&record.unwrap().bytes).unwrap())
+        .collect();
+    for round in samples.chunks(3) {
+        let parts: Vec<_> = round.iter().map(|s| s.component.as_str()).collect();
+        assert_eq!(parts, ["writer", "publisher", "search index"]);
+    }
+    samples
 }

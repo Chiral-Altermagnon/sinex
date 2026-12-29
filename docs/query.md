@@ -173,6 +173,19 @@ Use `similar:sinex:ev/<embedding-id>` with a stored `text.embedding` reference. 
 
 Event relations also expose `start` and `end` for declared spans; a point event has unknown span bounds, and an ongoing span has an unknown end. A player's report (`plays` from `player.changed`) ends at the same player's next report, at most its recorded length; the latest report of unknown length is ongoing. `snippet` is the generated search excerpt, available to explicit projections; it is unknown when the relation has no ranked search.
 
+### Derivation costs
+
+`telemetry` exposes the runner's six work counters as numeric fields. Divide
+total seconds by total keys to weight every key equally across samples.
+
+```sh
+sinex 'telemetry where component = derivation AND name = state.intervals AND since:24h | agg sum(keys_computed) as keys, sum(read_s) as reading, sum(compute_s) as computing, sum(write_s) as writing, sum(inputs_read) as inputs, sum(outputs_written) as outputs | fields keys, inputs, outputs, reading / keys as read_per_key, computing / keys as compute_per_key, writing / keys as write_per_key'
+```
+
+An idle interval contributes zero. Missing counters stay unknown, and a
+zero denominator gives an unknown cost. Compare `count(keys_computed)`
+with `count` to check how many samples supplied the counters.
+
 ### Typed payload fields
 
 Payload paths come from the kind registry, including nested objects, optional fields and
@@ -204,6 +217,17 @@ sinex 'events where event_type = command.executed | agg sum(payload.duration_ns)
   projected value's type; incompatible and absent values stay unknown.
 - An unknown value stays unknown (null), and an unknown list stays unknown.
 - Completion offers field names with their types at each position.
+
+The coverage facet reports the earlier of the requested commit position and
+the hourly consumer’s progress in `through`. At an earlier cut it subtracts
+later admissions from the hourly counts, including the retained time and
+kind of a tombstoned reading. A later backfill cannot fill an earlier gap.
+Even for a partial hour, a reading anywhere in that hour establishes capture.
+The time filter still restricts the event rows themselves.
+Current answers use the hourly aggregate directly.
+When later admissions could account for every live reading of an unregistered
+source and no earlier captured hour remains, historical discovery omits it,
+even if it once had archived gaps or untimed readings alone.
 
 ## Clocks and the logical day
 
@@ -268,7 +292,7 @@ sinex 'commands where when in last 7d | group by day(when), cwd | count | fill |
 - Sequences (`seq`), `exists` subqueries, attached child relations and `distinct` over
   declared identity behave as the shared crate states.
 
-Date functions use the same shared `DaySetting` as recall and stored day products, keeping nanoseconds, including seconds in the day start. `hour()` names the local clock hour, from 0 to 23; both occurrences of a repeated autumn hour have the same number.
+Date functions use the same shared `DaySetting` as recall and stored day products, keeping nanoseconds, including seconds in the day start. `hour()` names the local clock hour, from 0 to 23; both occurrences of a repeated autumn hour have the same number. Hourly `fill` lists only the distinct clock numbers that occurred in the requested interval.
 
 A word or phrase predicate narrows the rows read without changing the answer: the full predicate and class visibility still apply, including historical visibility, and ranking, snippets and ordering use the same selected events. A word under `OR` or `NOT` alone cannot narrow the read, and filters after a limit or grouping keep their position.
 

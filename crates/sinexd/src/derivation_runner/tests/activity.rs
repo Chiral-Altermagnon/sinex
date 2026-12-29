@@ -239,3 +239,68 @@ async fn quiet_windows_and_sessions_close_without_another_input(db: devkit::pg::
     assert!(!sessions[0].provisional);
     assert_eq!(sessions[0].close_reason.as_deref(), Some("gap"));
 }
+
+/// Comparing and switching the hour producers as one rollout must preserve
+/// the supported time even when archiving a parent also hides its children.
+#[devkit::test]
+async fn switching_projects_returns_a_boundary_span_to_its_own_hour(db: devkit::pg::TestDatabase) {
+    use sinex_model::event_types::work::ProjectSpan;
+
+    const NAME: &str = "activity.projects";
+    let world = World::new(db).await;
+    world.admit(vec![physical(3580), physical(3600)]).await;
+    let mut runner = world.runner().await;
+    runner.clock = Some(at(86_400));
+    runner.catch_up().await.unwrap();
+    let original = world.live::<ProjectSpan>().await;
+    assert_eq!(original.len(), 1);
+    assert_eq!(
+        (original[0].started_at, original[0].ended_at),
+        (at(3580), at(3600))
+    );
+
+    // Reproduce both possible ownership shapes without keeping an old producer.
+    // The following hour could claim the same output through inclusive overlap.
+    let owner = json!({"hour":at(0)});
+    let next = json!({"hour":at(3600)});
+    sqlx::query("INSERT INTO derivation.outputs (derivation,key,event_id,selected)
+                 SELECT derivation,$1,event_id,true FROM derivation.outputs WHERE derivation=$2 AND key=$3")
+        .bind(&next).bind(NAME).bind(&owner).execute(&mut runner.read).await.unwrap();
+    let trial = runner.compare(NAME, None, 1).await.unwrap();
+    assert_eq!(
+        (trial.same, trial.removed, trial.added),
+        (1, 1, 0),
+        "{trial}"
+    );
+    assert_eq!(trial.examples[0].key, next);
+
+    // If the later write displaced the original, the very same span must
+    // be added back under the owning key as it leaves the later one.
+    sqlx::query("UPDATE derivation.outputs SET selected=false WHERE derivation=$1 AND key=$2")
+        .bind(NAME)
+        .bind(&owner)
+        .execute(&mut runner.read)
+        .await
+        .unwrap();
+    let pair = runner.compare(NAME, None, 1).await.unwrap();
+    assert_eq!(
+        (pair.added, pair.removed, pair.changed),
+        (1, 1, 0),
+        "{pair}"
+    );
+    for example in &pair.examples {
+        let side = if example.key == owner {
+            &example.new
+        } else {
+            &example.old
+        };
+        let payload = &side.as_ref().unwrap().payload;
+        assert_eq!(payload["project_span"], original[0].project_span);
+    }
+    runner.switch(NAME, pair.id.unwrap(), "test").await.unwrap();
+    runner.catch_up().await.unwrap();
+    assert_eq!(world.live::<ProjectSpan>().await, original);
+    let cmp = runner.compare(NAME, None, 1).await.unwrap();
+    assert_eq!((cmp.same, cmp.behind, cmp.refused), (1, 0, 0), "{cmp}");
+    assert_eq!((cmp.added, cmp.changed, cmp.removed), (0, 0, 0), "{cmp}");
+}

@@ -19,8 +19,8 @@ impl Journal {
             "#!{}\nprintf '%s\\n' \"$@\" > \"$JOURNAL_ARGUMENTS\"\n\
              case \" $* \" in *--after-cursor=*) exit 0 ;; esac\n\
              printf '%s\\n' \
-             '{{\"__CURSOR\":\"s=fixture;i=1\",\"MESSAGE\":\"repeated synthetic entry\"}}' \
-             '{{\"__CURSOR\":\"s=fixture;i=2\",\"MESSAGE\":\"repeated synthetic entry\"}}'\n",
+             '__CURSOR=s=fixture;i=1' 'MESSAGE=repeated synthetic entry' '' \
+             '__CURSOR=s=fixture;i=2' 'MESSAGE=repeated synthetic entry' ''\n",
             String::from_utf8(shell.stdout).unwrap().trim(),
         );
         let journalctl = directory.path().join("journalctl");
@@ -62,6 +62,16 @@ impl Journal {
             .map(str::to_owned)
             .collect()
     }
+
+    fn entries(&self) -> Vec<Vec<u8>> {
+        use sinex_source_core::drivers::live_stream::{segment_records, segments};
+        segments(&self.spool)
+            .unwrap()
+            .into_iter()
+            .flat_map(|index| segment_records(&self.spool, index).unwrap())
+            .map(|record| record.unwrap().bytes)
+            .collect()
+    }
 }
 
 #[devkit::test]
@@ -89,31 +99,16 @@ fn configured_journal_capture_keeps_the_finite_range_on_resume() {
     assert!(arguments.contains(&"--directory=/archives/journal".into()));
     assert!(arguments.contains(&"--since=2026-01-01 00:00:00 UTC".into()));
     assert!(arguments.contains(&"--until=2026-01-02 00:00:00 UTC".into()));
+    assert!(arguments.contains(&"--output=export".into()));
     let segments = sinex_source_core::drivers::live_stream::segments(&journal.spool).unwrap();
-    let captured: Vec<_> = segments
-        .into_iter()
-        .flat_map(|index| {
-            std::fs::read_to_string(journal.spool.join(format!("{index:012}.ndjson")))
-                .unwrap()
-                .lines()
-                .map(|line| {
-                    serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(line)
-                        .unwrap()
-                })
-                .collect::<Vec<_>>()
-        })
-        .map(|record| {
-            let (_, bytes) = sinex_source_core::drivers::live_stream::received(&record).unwrap();
-            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
-        })
-        .collect();
-    assert_eq!(
-        captured,
-        vec![
-            json!({"__CURSOR":"s=fixture;i=1","MESSAGE":"repeated synthetic entry"}),
-            json!({"__CURSOR":"s=fixture;i=2","MESSAGE":"repeated synthetic entry"}),
-        ]
-    );
+    assert_eq!(segments.len(), 1);
+    let segment = journal.spool.join(format!("{:012}.stream", segments[0]));
+    let before_resume = std::fs::read(&segment).unwrap();
+    let expected = [
+        b"__CURSOR=s=fixture;i=1\nMESSAGE=repeated synthetic entry\n\n".as_slice(),
+        b"__CURSOR=s=fixture;i=2\nMESSAGE=repeated synthetic entry\n\n".as_slice(),
+    ];
+    assert_eq!(journal.entries(), expected);
     let output = journal.capture(&[]);
     assert!(
         output.status.success(),
@@ -121,6 +116,8 @@ fn configured_journal_capture_keeps_the_finite_range_on_resume() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(String::from_utf8_lossy(&output.stdout), "captured 0\n");
+    assert_eq!(std::fs::read(segment).unwrap(), before_resume);
+    assert_eq!(journal.entries(), expected);
     let arguments = journal.arguments();
     assert!(arguments.contains(&"--after-cursor=s=fixture;i=2".into()));
     assert!(arguments.contains(&"--until=2026-01-02 00:00:00 UTC".into()));

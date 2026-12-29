@@ -1,4 +1,14 @@
 use super::*;
+use crate::RecordShape;
+
+fn wrapped_record(received: Timestamp, line: &[u8]) -> Vec<u8> {
+    let line = std::str::from_utf8(line).unwrap();
+    let mut bytes =
+        serde_json::to_vec(&json!({"line": line, "received_ns": received.unix_ns().to_string()}))
+            .unwrap();
+    bytes.push(b'\n');
+    bytes
+}
 
 fn dir() -> PathBuf {
     std::env::temp_dir().join(format!("sinex-live-{}", uuid::Uuid::now_v7()))
@@ -20,9 +30,12 @@ fn lines_of(a: &Acquired) -> Vec<String> {
     m.records
         .iter()
         .map(|(s, e)| {
-            let record: Map<String, Value> =
-                serde_json::from_slice(&crate::test_support::body(m)[*s..*e]).unwrap();
-            String::from_utf8(received(&record).unwrap().1).unwrap()
+            let bytes = &crate::test_support::body(m)[*s..*e];
+            if m.manifest.details.contains_key("received_ns") {
+                String::from_utf8(bytes.to_vec()).unwrap()
+            } else {
+                String::from_utf8(Captured::decode(bytes).unwrap().bytes).unwrap()
+            }
         })
         .collect()
 }
@@ -40,7 +53,7 @@ fn captured_lines_are_acquired_once_in_order() {
     assert_eq!(n, 3);
     let mut live = stream(&spool);
     let first = live.poll(&Value::Null).unwrap();
-    assert_eq!(lines_of(&first), vec!["a>>1", "b>>2", "c>>3"]);
+    assert_eq!(lines_of(&first), vec!["a>>1\n", "b>>2\n", "c>>3"]);
     let cursor = end_cursor(&first);
     let again = live.poll(&cursor).unwrap();
     assert!(again.material.is_none());
@@ -54,9 +67,13 @@ fn staged_spools_use_current_grants_and_leave_segments_intact() {
     std::fs::create_dir(&spool).unwrap();
     let first = segment_path(&spool, 0);
     let outside = root.join("outside");
-    std::fs::write(&outside, frame(Timestamp::now(), b"outside")).unwrap();
+    std::fs::write(&outside, wrapped_record(Timestamp::now(), b"outside")).unwrap();
     std::os::unix::fs::symlink(&outside, &first).unwrap();
-    std::fs::write(segment_path(&spool, 1), frame(Timestamp::now(), b"second")).unwrap();
+    std::fs::write(
+        segment_path(&spool, 1),
+        wrapped_record(Timestamp::now(), b"second"),
+    )
+    .unwrap();
 
     let mut reader = stream(&spool);
     reader
@@ -68,7 +85,7 @@ fn staged_spools_use_current_grants_and_leave_segments_intact() {
     assert_eq!(unavailable.cursor_without_material, Value::Null);
 
     std::fs::remove_file(&first).unwrap();
-    std::fs::write(&first, frame(Timestamp::now(), b"first")).unwrap();
+    std::fs::write(&first, wrapped_record(Timestamp::now(), b"first")).unwrap();
     let acquired = reader.poll(&Value::Null).unwrap();
     assert_eq!(lines_of(&acquired), vec!["first"]);
     let next = reader.poll(&end_cursor(&acquired)).unwrap();
@@ -122,9 +139,19 @@ fn parts_continue_across_segments() {
 
 #[devkit::test]
 fn bytes_that_are_not_utf8_survive() {
-    let record: Map<String, Value> =
-        serde_json::from_slice(&frame(Timestamp::now(), &[0xff, b'a'])).unwrap();
-    assert_eq!(received(&record).unwrap().1, vec![0xff, b'a']);
+    let old = Captured::decode(br#"{"received_ns":"88","line_hex":"ff61"}"#).unwrap();
+    assert_eq!(old.bytes, vec![0xff, b'a']);
+    let spool = tempfile::tempdir().unwrap();
+    let mut writer = SpoolWriter::open(spool.path(), Default::default()).unwrap();
+    writer.append(old.received, &old.bytes).unwrap();
+    writer.sync().unwrap();
+    let captured = segment_records(spool.path(), 0)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    assert_eq!(captured.received, old.received);
+    assert_eq!(captured.bytes, old.bytes);
 }
 
 #[devkit::test]
@@ -136,7 +163,7 @@ fn a_restarted_capture_starts_a_new_segment() {
     // A partial line left by a crash stays where it is.
     let mut f = OpenOptions::new()
         .append(true)
-        .open(segment_path(&spool, 0))
+        .open(segment_path(&spool, 0).with_extension("stream"))
         .unwrap();
     f.write_all(b"{\"partial").unwrap();
     let w = SpoolWriter::open(&spool, Rotation::default()).unwrap();
@@ -204,29 +231,62 @@ fn closed_segments_continue_but_active_or_partial_eof_waits() {
     assert!(!live.has_more());
     let mut tail = OpenOptions::new()
         .append(true)
-        .open(segment_path(&spool, capture.segment()))
+        .open(segment_path(&spool, capture.segment()).with_extension("stream"))
         .unwrap();
     tail.write_all(b"{\"partial").unwrap();
     let partial = live.poll(&empty.cursor_without_material).unwrap();
     assert!(partial.material.is_none());
     assert!(!live.has_more());
+    drop(capture);
+    let mut later = SpoolWriter::open(&spool, Default::default()).unwrap();
+    later.append(Timestamp::now(), b"fourth").unwrap();
+    later.sync().unwrap();
+    let closed = live.poll(&partial.cursor_without_material).unwrap();
+    let material = closed.material.as_ref().unwrap();
+    assert_eq!(crate::test_support::body(material), b"{\"partial");
+    assert!(matches!(
+        &drained(material)[..],
+        [sinex_model::RecordOutcome::Failure { .. }]
+    ));
+    assert_eq!(
+        lines_of(&live.poll(&end_cursor(&closed)).unwrap()),
+        ["fourth"]
+    );
 }
 
 /// Reads captured lines only; a gap record reaching it is a failure.
 struct LinesOnly;
 
 impl crate::StatelessParser for LinesOnly {
-    type Record<'a> = Map<String, Value>;
+    type Record<'a> = Captured;
     type Payload = Gap;
 
     fn parse(
         &self,
-        record: &Map<String, Value>,
+        _record: &Captured,
         _: &crate::RecordContext<'_>,
     ) -> Result<Vec<Gap>, crate::RecordError> {
-        received(record).map_err(crate::RecordError::new)?;
         Ok(vec![])
     }
+}
+
+fn drained(material: &crate::drivers::NewMaterial) -> Vec<sinex_model::RecordOutcome> {
+    let output = crate::drain::drain(
+        &crate::Stateless(LinesOnly),
+        crate::DrainInput {
+            source: "example.stream",
+            class: sinex_model::Class::Guarded,
+            material: material.id,
+            bytes: crate::drain::RecordBytes::Slice(crate::test_support::body(material)),
+            records: &material.records,
+            carry: Value::Null,
+            reading_order: &*material.reading_order,
+            limits: crate::Limits::default(),
+            manifest: &material.manifest,
+        },
+    )
+    .unwrap();
+    output.into_iter().flat_map(|o| o.outcomes).collect()
 }
 
 /// A mark left by an earlier capture process survives the restart: the next
@@ -257,27 +317,14 @@ fn an_outage_is_a_gap_of_the_spool_source_across_a_restart() {
     assert!(unable().iter().all(|(path, _)| path != &spool));
     assert!(!spool.join(UNABLE_FILE).exists());
 
-    let acquired = stream(&spool).poll(&Value::Null).unwrap();
-    let material = acquired.material.unwrap();
-    assert_eq!(material.records.len(), 3);
-    let output = crate::drain::drain(
-        &crate::Stateless(LinesOnly),
-        crate::DrainInput {
-            source: "example.stream",
-            class: sinex_model::Class::Guarded,
-            material: material.id,
-            bytes: crate::drain::RecordBytes::Slice(crate::test_support::body(&material)),
-            records: &material.records,
-            carry: Value::Null,
-            reading_order: &*material.reading_order,
-            limits: crate::Limits::default(),
-            manifest: &material.manifest,
-        },
-    )
-    .unwrap();
-    let outcomes: Vec<_> = output.iter().flat_map(|o| o.outcomes.iter()).collect();
+    let mut reader = stream(&spool);
+    let acquired = reader.poll(&Value::Null).unwrap();
+    let next = reader.poll(&end_cursor(&acquired)).unwrap();
+    assert_eq!(lines_of(&next), ["one", "two"]);
+    let mut outcomes = drained(acquired.material.as_ref().unwrap());
+    outcomes.extend(drained(next.material.as_ref().unwrap()));
     assert_eq!(outcomes.len(), 3);
-    let sinex_model::RecordOutcome::Events { events, .. } = outcomes[0] else {
+    let sinex_model::RecordOutcome::Events { events, .. } = &outcomes[0] else {
         panic!("{:?}", outcomes[0]);
     };
     let gap = events[0].payload_as::<Gap>().unwrap();
@@ -298,7 +345,7 @@ fn an_outage_is_a_gap_of_the_spool_source_across_a_restart() {
 /// A captured line whose text looks like a gap record stays a line.
 #[devkit::test]
 fn a_line_quoting_a_gap_record_is_not_a_gap() {
-    let raw = frame(
+    let raw = wrapped_record(
         Timestamp::from_unix_secs(1).unwrap(),
         br#"{"gap":{"start":null,"end":null,"reason":"x"}}"#,
     );
@@ -340,7 +387,11 @@ fn an_unreadable_mark_is_absent_and_clearing_removes_it_from_disk() {
 fn spooled_gaps(spool: &Path) -> Vec<(Timestamp, Timestamp, String)> {
     let mut gaps = Vec::new();
     for index in segments(spool).unwrap() {
-        let bytes = std::fs::read(segment_path(spool, index)).unwrap();
+        let path = segment_path(spool, index);
+        if !path.exists() {
+            continue;
+        }
+        let bytes = std::fs::read(path).unwrap();
         for line in bytes.split(|b| *b == b'\n') {
             if let Some(gap) = spooled_gap(line, "example.stream") {
                 let gap = gap.unwrap();
@@ -451,7 +502,7 @@ fn add(spool: &Path, lines: &[&str]) {
         .unwrap();
     for line in lines {
         segment
-            .write_all(&frame(
+            .write_all(&wrapped_record(
                 Timestamp::from_unix_secs(1).unwrap(),
                 line.as_bytes(),
             ))
@@ -612,4 +663,532 @@ fn a_known_cause_replaces_the_bare_end_of_capture() {
     assert_eq!(gaps.len(), 1);
     assert_eq!(gaps[0].2, "disconnected");
     assert!(before <= gaps[0].0 && gaps[0].0 <= ended);
+}
+
+#[devkit::test]
+fn sync_does_not_wait_for_another_record() {
+    use std::os::unix::net::UnixStream;
+    let dir = tempfile::tempdir().unwrap();
+    let mut writer = SpoolWriter::open(dir.path(), Rotation::default()).unwrap();
+    let (mut send, receive) = UnixStream::pair().unwrap();
+    receive
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    send.write_all(b"quiet\npartial").unwrap();
+    let count = capture_records(
+        std::io::BufReader::new(receive),
+        &mut writer,
+        Duration::from_millis(10),
+        |input, line| Ok(input.read_until(b'\n', line)? > 0),
+        |last| {
+            if last == b"quiet\n" {
+                send.write_all(b" rest\n")?;
+                send.shutdown(std::net::Shutdown::Write)?;
+            } else {
+                assert_eq!(last, b"partial rest\n");
+            }
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!((count, writer.syncs()), (2, 2));
+}
+
+#[devkit::test]
+fn sync_failure_ends_an_idle_capture_without_consuming_the_next_record() {
+    use std::io::Read;
+    use std::os::unix::net::UnixStream;
+    let dir = tempfile::tempdir().unwrap();
+    let mut writer = SpoolWriter::open(dir.path(), Rotation::default()).unwrap();
+    let (mut send, mut receive) = UnixStream::pair().unwrap();
+    receive
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    send.write_all(b"first\n").unwrap();
+    let error = capture_records(
+        std::io::BufReader::new(&receive),
+        &mut writer,
+        Duration::from_millis(10),
+        |input, line| Ok(input.read_until(b'\n', line)? > 0),
+        |last| {
+            assert_eq!(last, b"first\n");
+            send.write_all(b"second\n")?;
+            Err(std::io::Error::other("cannot save cursor"))
+        },
+    )
+    .unwrap_err();
+    assert_eq!(error.to_string(), "cannot save cursor");
+    let mut remaining = [0; 7];
+    receive.read_exact(&mut remaining).unwrap();
+    assert_eq!(&remaining, b"second\n");
+}
+
+#[devkit::test]
+fn rotation_prefix_includes_intervening_gaps_but_never_skips_a_missing_segment() {
+    let dir = tempfile::tempdir().unwrap();
+    let spool = dir.path();
+    let mut writer = SpoolWriter::open(spool, Default::default()).unwrap();
+    writer.append(Timestamp::now(), b"first").unwrap();
+    writer.sync().unwrap();
+    let mut live = stream(spool);
+    let cursor = end_cursor(&live.poll(&Value::Null).unwrap());
+    drop(writer);
+    // Model a first walk seeing the last rotation, not the intervening gap.
+    let gap = segment_path(spool, 1);
+    std::fs::write(&gap, wrapped_record(Timestamp::now(), b"middle")).unwrap();
+    let mut next = SpoolWriter::open(spool, Default::default()).unwrap();
+    next.append(Timestamp::now(), b"last").unwrap();
+    next.sync().unwrap();
+    let last = next.segment();
+    drop(next);
+    let _later = SpoolWriter::open(spool, Default::default()).unwrap();
+    assert_eq!(
+        list_through(spool, &InputAccess::Local, last)
+            .unwrap()
+            .into_keys()
+            .collect::<Vec<_>>(),
+        [0, 1, 2]
+    );
+    std::fs::remove_file(&gap).unwrap();
+    assert!(live.poll(&cursor).is_err());
+    let first = live.poll(&Value::Null).unwrap();
+    assert_eq!(lines_of(&first), ["first"]);
+    assert!(live.poll(&end_cursor(&first)).is_err());
+    assert_eq!(live.committed(&cursor).unwrap(), 0);
+    std::fs::write(&gap, wrapped_record(Timestamp::now(), b"middle")).unwrap();
+    assert_eq!(lines_of(&live.poll(&cursor).unwrap()), ["middle"]);
+}
+
+#[devkit::test]
+fn wrapped_cursor_crosses_a_torn_suffix_into_native_capture() {
+    let spool = spool_of(&["read", "unread"]);
+    let mut reader = stream(&spool);
+    let first = reader.poll(&Value::Null).unwrap();
+    let material = first.material.as_ref().unwrap();
+    let saved = (material.cursor_at)(material.records[0].1).unwrap();
+    let path = segment_path(&spool, 0);
+    OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap()
+        .write_all(b"{\"line\":")
+        .unwrap();
+    let mut writer = SpoolWriter::open(&spool, Rotation::default()).unwrap();
+    let native = br#"{"gap":{"reason":"data"}}"#;
+    writer
+        .append(Timestamp::from_unix_secs(3).unwrap(), native)
+        .unwrap();
+    writer.sync().unwrap();
+    let mut reader = stream(&spool);
+    let old = reader.poll(&saved).unwrap();
+    let old_material = old.material.as_ref().unwrap();
+    let outcomes = drained(old_material);
+    assert_eq!(outcomes.len(), 2);
+    assert!(matches!(
+        outcomes[0],
+        sinex_model::RecordOutcome::Events { .. }
+    ));
+    let sinex_model::RecordOutcome::Failure { location, .. } = &outcomes[1] else {
+        panic!("no failure")
+    };
+    assert_eq!(location.material, old_material.id);
+    assert_eq!(
+        &crate::test_support::body(old_material)[location.record_offset as usize..],
+        b"{\"line\":"
+    );
+    let end = end_cursor(&old);
+    assert_eq!(
+        end["inner"]["offset"],
+        std::fs::metadata(&path).unwrap().len()
+    );
+    assert_eq!(reader.committed(&end).unwrap(), 0);
+    let next = reader.poll(&end).unwrap();
+    let part = next.material.as_ref().unwrap();
+    assert_eq!(part.previous_part, Some(old_material.id));
+    assert_eq!(crate::test_support::body(part), native);
+    assert_eq!(part.manifest.detail("received_ns")[0], 3_000_000_000_i64);
+    assert!(
+        matches!(&drained(part)[..], [sinex_model::RecordOutcome::Events { events, .. }] if events.is_empty())
+    );
+    assert_eq!(reader.committed(&end_cursor(&next)).unwrap(), 1);
+    assert!(!path.exists());
+}
+
+#[devkit::test]
+fn unavailable_local_segment_holds_the_cursor_and_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let spool = dir.path();
+    let mut writer = SpoolWriter::open(
+        spool,
+        Rotation {
+            max_bytes: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for line in [b"first".as_slice(), b"second", b"third"] {
+        writer.append(Timestamp::now(), line).unwrap();
+    }
+    writer.sync().unwrap();
+    let mut live = stream(spool);
+    let first = end_cursor(&live.poll(&Value::Null).unwrap());
+    let path = spool.join("000000000001.stream");
+    let held = spool.join("holding");
+    std::fs::rename(&path, &held).unwrap();
+    std::os::unix::fs::symlink("missing", &path).unwrap();
+    let unavailable = live.poll(&first).unwrap();
+    assert!(unavailable.observation.unavailable.is_some());
+    assert_eq!(unavailable.cursor_without_material, first);
+    assert_eq!(live.committed(&first).unwrap(), 0);
+    assert!(held.exists());
+    std::fs::rename(&held, &path).unwrap();
+    let second = live.poll(&first).unwrap();
+    assert_eq!(lines_of(&second), ["second"]);
+    let third = live.poll(&end_cursor(&second)).unwrap();
+    assert_eq!(lines_of(&third), ["third"]);
+    assert_eq!(live.committed(&end_cursor(&third)).unwrap(), 2);
+    assert!(!path.exists());
+}
+
+#[devkit::test]
+fn frame_bytes_are_distinct_from_citable_source_bytes_and_restart_offsets() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("000000000000.stream");
+    let mut writer = SpoolWriter::open(dir.path(), Rotation::default()).unwrap();
+    let first = b"a\0\xff\n";
+    let second = b"next\n";
+    for (ns, line) in [(25_i64, first.as_slice()), (-6, second.as_slice())] {
+        writer
+            .append(Timestamp::from_unix_ns(ns as i128).unwrap(), line)
+            .unwrap();
+    }
+    writer.sync().unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    let mut expected = Vec::new();
+    for (ns, line) in [(25_i64, first.as_slice()), (-6, second.as_slice())] {
+        let mut signed = (line.len() as u64).to_le_bytes().to_vec();
+        signed.extend_from_slice(&ns.to_le_bytes());
+        expected.extend_from_slice(&signed);
+        signed.extend_from_slice(line);
+        expected.extend_from_slice(blake3::hash(&signed).as_bytes());
+        expected.extend_from_slice(&(!(line.len() as u64)).to_le_bytes());
+        expected.extend_from_slice(line);
+    }
+    assert_eq!(bytes, expected);
+    let look = stream(dir.path()).poll(&Value::Null).unwrap();
+    let material = look.material.as_ref().unwrap();
+    assert_eq!(crate::test_support::body(material), b"a\0\xff\nnext\n");
+    assert_eq!(material.manifest.detail("received_ns"), &json!([25, -6]));
+    let saved = (material.cursor_at)(first.len()).unwrap();
+    assert_eq!(saved["inner"]["through"], first.len());
+    assert_eq!(saved["inner"]["offset"], first.len() + 56);
+    let next = stream(dir.path()).poll(&saved).unwrap();
+    assert_eq!(lines_of(&next), ["next\n"]);
+    assert_eq!(end_cursor(&next)["inner"]["offset"], bytes.len());
+    assert_eq!(backup_prefix(&path).unwrap(), bytes.len() as u64);
+}
+
+#[devkit::test]
+fn every_native_tear_keeps_exactly_the_committed_prefix_and_failed_bytes() {
+    // Construct the wire image independently of the writer and framer.
+    let payload = b"data\0\xff\n";
+    let mut signed = (payload.len() as u64).to_le_bytes().to_vec();
+    signed.extend_from_slice(&25_i64.to_le_bytes());
+    signed.extend_from_slice(payload);
+    let frame = [
+        &signed[..16],
+        blake3::hash(&signed).as_bytes(),
+        &(!(payload.len() as u64)).to_le_bytes(),
+        payload,
+    ]
+    .concat();
+    for cut in 0..=frame.len() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("000000000000.stream");
+        let bytes = [frame.as_slice(), &frame[..cut]].concat();
+        std::fs::write(&path, &bytes).unwrap();
+        let committed = if cut == frame.len() {
+            bytes.len()
+        } else {
+            frame.len()
+        };
+        assert_eq!(backup_prefix(&path).unwrap(), committed as u64, "cut {cut}");
+        let open = stream(dir.path()).poll(&Value::Null).unwrap();
+        let cursor = end_cursor(&open);
+        assert_eq!(cursor["inner"]["offset"], committed, "cut {cut}");
+        assert_eq!(
+            crate::test_support::body(open.material.as_ref().unwrap()),
+            payload.repeat(committed / frame.len())
+        );
+        // Rotation closes the prefix without repairing or padding it.
+        std::fs::write(segment_path(dir.path(), 1), b"").unwrap();
+        let closed = stream(dir.path()).poll(&cursor).unwrap();
+        if committed == bytes.len() {
+            assert!(closed.material.is_none());
+            continue;
+        }
+        let material = closed.material.as_ref().unwrap();
+        assert_eq!(crate::test_support::body(material), &frame[..cut]);
+        assert_eq!(material.manifest.detail("received_ns"), &json!([null]));
+        assert!(matches!(
+            drained(material).as_slice(),
+            [sinex_model::RecordOutcome::Failure { .. }]
+        ));
+        let done = end_cursor(&closed);
+        assert_eq!(done["inner"]["offset"], bytes.len());
+        assert!(stream(dir.path()).poll(&done).unwrap().material.is_none());
+    }
+}
+
+#[devkit::test]
+fn a_damaged_length_cannot_promote_an_embedded_spool_to_capture() {
+    let frame = |bytes: &[u8]| {
+        [
+            records::header(Timestamp::now(), bytes).unwrap().as_slice(),
+            bytes,
+        ]
+        .concat()
+    };
+    let first = frame(b"nested one");
+    let payload = [first.as_slice(), &frame(b"nested two")].concat();
+    for length in [0, first.len() as u64] {
+        let mut bytes = frame(&payload);
+        // Both wrong offsets point at the beginning of a fully valid suffix.
+        bytes[..8].copy_from_slice(&length.to_le_bytes());
+        assert_eq!(
+            records::closed_frames(&bytes),
+            (vec![(0, bytes.len())], bytes.len())
+        );
+        assert_eq!(material_bytes(&bytes[..]).unwrap(), bytes);
+    }
+}
+
+#[devkit::test]
+fn closed_damage_resumes_only_at_a_verified_suffix() {
+    for (changed, tear_last) in [
+        (0, false),
+        (8, false),
+        (16, false),
+        (48, false),
+        (56, false),
+        (56, true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("000000000000.stream");
+        let mut writer = SpoolWriter::open(dir.path(), Rotation::default()).unwrap();
+        let mut boundary = 0;
+        for line in [b"first".as_slice(), b"broken", b"untrusted"] {
+            writer.append(Timestamp::now(), line).unwrap();
+            if boundary == 0 {
+                boundary = path.metadata().unwrap().len() as usize;
+            }
+        }
+        writer.sync().unwrap();
+        drop(writer);
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[boundary + changed] ^= 0x80;
+        if tear_last {
+            bytes.truncate(bytes.len() - 1);
+        }
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(
+            backup_prefix(&path).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        assert_eq!(segment_records(dir.path(), 0).unwrap().count(), 1);
+        let open = stream(dir.path()).poll(&Value::Null).unwrap();
+        assert_eq!(lines_of(&open), ["first"]);
+        let cursor = end_cursor(&open);
+        assert!(stream(dir.path()).poll(&cursor).unwrap().material.is_none());
+        let _drain = close_for_drain(dir.path()).unwrap();
+        let stop = if matches!(changed, 0 | 48) || tear_last {
+            bytes.len()
+        } else {
+            boundary + 56 + b"broken".len()
+        };
+        let closed = stream(dir.path()).poll(&cursor).unwrap();
+        let material = closed.material.as_ref().unwrap();
+        assert_eq!(crate::test_support::body(material), &bytes[boundary..stop]);
+        assert!(matches!(
+            drained(material).as_slice(),
+            [sinex_model::RecordOutcome::Failure { .. }]
+        ));
+        let expected = [b"first".as_slice(), &bytes[boundary..stop]].concat();
+        assert_eq!(material_bytes(&bytes[..stop]).unwrap(), expected);
+        let all = stream(dir.path()).poll(&Value::Null).unwrap();
+        assert_eq!(
+            crate::test_support::body(all.material.as_ref().unwrap()),
+            expected
+        );
+        assert_eq!(end_cursor(&all)["inner"]["offset"], stop);
+        let resume = end_cursor(&closed);
+        assert_eq!(resume["inner"]["offset"], stop);
+        let next = stream(dir.path()).poll(&resume).unwrap();
+        if stop == bytes.len() {
+            assert!(next.material.is_none());
+        } else {
+            assert_eq!(lines_of(&next), ["untrusted"]);
+            assert_eq!(material_bytes(&bytes[stop..]).unwrap(), b"untrusted");
+            assert_eq!(end_cursor(&next)["inner"]["offset"], bytes.len());
+            assert!(
+                stream(dir.path())
+                    .poll(&end_cursor(&next))
+                    .unwrap()
+                    .material
+                    .is_none()
+            );
+        }
+    }
+}
+
+#[devkit::test]
+fn a_short_spool_skips_only_the_original_inode_even_before_rotation() {
+    for replaced in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("000000000000.stream");
+        let mut writer = SpoolWriter::open(dir.path(), Rotation::default()).unwrap();
+        writer.append(Timestamp::now(), b"admitted").unwrap();
+        let boundary = path.metadata().unwrap().len();
+        writer.append(Timestamp::now(), b"lost tail").unwrap();
+        let saved = end_cursor(&stream(dir.path()).poll(&Value::Null).unwrap());
+        drop(writer);
+        if replaced {
+            std::fs::rename(&path, dir.path().join("original")).unwrap();
+            let mut other = SpoolWriter::open(dir.path(), Rotation::default()).unwrap();
+            other.append(Timestamp::now(), b"restored").unwrap();
+            other.sync().unwrap();
+        } else {
+            File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_len(boundary)
+                .unwrap();
+        }
+        let before = stream(dir.path()).poll(&saved).unwrap();
+        if replaced {
+            assert_eq!(lines_of(&before), ["restored"]);
+        } else {
+            assert!(before.material.is_none());
+            assert_eq!(before.cursor_without_material, saved);
+        }
+        let mut next = SpoolWriter::open(dir.path(), Rotation::default()).unwrap();
+        next.append(Timestamp::now(), b"next").unwrap();
+        next.sync().unwrap();
+        let acquired = stream(dir.path()).poll(&saved).unwrap();
+        if replaced {
+            assert_eq!(lines_of(&acquired), ["restored"]);
+            assert_eq!(left(&acquired).unwrap().reason, "replaced");
+        } else {
+            assert_eq!(lines_of(&acquired), ["next"]);
+            assert_eq!(left(&acquired), None);
+        }
+    }
+}
+
+#[devkit::test]
+fn capture_and_drain_exclude_each_other_without_closing_a_live_segment() {
+    let dir = tempfile::tempdir().unwrap();
+    let spool = dir.path();
+    let open = || SpoolWriter::open(spool, Rotation::default());
+    let busy = || {
+        assert!(matches!(open(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+        assert_eq!(
+            close_for_drain(spool).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    };
+    let mut writer = open().unwrap();
+    writer.append(Timestamp::now(), b"first").unwrap();
+    busy();
+    assert_eq!(segments(spool).unwrap(), [0]);
+    writer.append(Timestamp::now(), b"second").unwrap();
+    writer.sync().unwrap();
+    drop(writer);
+
+    let drain = close_for_drain(spool).unwrap();
+    let mut reader = stream(spool);
+    let read = reader.poll(&Value::Null).unwrap();
+    assert_eq!(lines_of(&read), ["first", "second"]);
+    let cursor = reader
+        .poll(&end_cursor(&read))
+        .unwrap()
+        .cursor_without_material;
+    reader.committed(&cursor).unwrap();
+    busy();
+    prepare_rollback(spool, &cursor).unwrap();
+    drop(drain);
+    assert_eq!(open().unwrap().segment(), 2);
+}
+
+#[devkit::test]
+fn drained_spool_can_run_the_old_release_then_resume_native_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let spool = dir.path();
+    let drain = close_for_drain(spool).unwrap();
+    prepare_rollback(spool, &Value::Null).unwrap();
+    drop(drain);
+    assert!(segments(spool).unwrap().is_empty());
+    let mut writer = SpoolWriter::open(
+        spool,
+        Rotation {
+            max_bytes: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for line in [b"one".as_slice(), b"two"] {
+        writer.append(Timestamp::now(), line).unwrap();
+    }
+    writer.sync().unwrap();
+    drop(writer);
+    drop(close_for_drain(spool).unwrap());
+    let drain = close_for_drain(spool).unwrap();
+    assert_eq!(segments(spool).unwrap(), [0, 1, 2]);
+    assert!(prepare_rollback(spool, &Value::Null).is_err());
+    let mut reader = stream(spool);
+    let mut cursor = Value::Null;
+    for line in ["one", "two"] {
+        let read = reader.poll(&cursor).unwrap();
+        assert_eq!(lines_of(&read), [line]);
+        cursor = end_cursor(&read);
+        reader.committed(&cursor).unwrap();
+        assert!(prepare_rollback(spool, &cursor).is_err());
+    }
+    let empty = reader.poll(&cursor).unwrap();
+    assert!(empty.material.is_none());
+    cursor = empty.cursor_without_material;
+    assert_eq!(cursor["segment"], 2);
+    assert!(prepare_rollback(spool, &cursor).is_err());
+    reader.committed(&cursor).unwrap();
+    prepare_rollback(spool, &cursor).unwrap();
+    prepare_rollback(spool, &cursor).unwrap();
+    drop(drain);
+    // The old release enumerates .ndjson alone. It starts at the last
+    // such number plus one and unlinks numbers below the saved cursor.
+    let old_files = || indexes(spool, ".ndjson", &InputAccess::Local).unwrap();
+    let opened = old_files().last().map_or(0, |n| n + 1);
+    assert_eq!(opened, 3);
+    let path = segment_path(spool, opened);
+    File::create_new(&path)
+        .unwrap()
+        .write_all(&wrapped_record(Timestamp::now(), b"old"))
+        .unwrap();
+    for n in old_files()
+        .into_iter()
+        .filter(|n| *n < cursor["segment"].as_u64().unwrap())
+    {
+        std::fs::remove_file(segment_path(spool, n)).unwrap();
+    }
+    assert!(path.exists());
+    assert!(prepare_rollback(spool, &cursor).is_err());
+    let read = reader.poll(&cursor).unwrap();
+    assert_eq!(lines_of(&read), ["old"]);
+    cursor = end_cursor(&read);
+    reader.committed(&cursor).unwrap();
+    let mut writer = SpoolWriter::open(spool, Rotation::default()).unwrap();
+    assert_eq!(writer.segment(), 4);
+    writer.append(Timestamp::now(), b"new").unwrap();
+    writer.sync().unwrap();
+    assert_eq!(lines_of(&stream(spool).poll(&cursor).unwrap()), ["new"]);
 }

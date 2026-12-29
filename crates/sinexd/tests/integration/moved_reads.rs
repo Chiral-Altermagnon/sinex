@@ -5,7 +5,7 @@
 //! - a line is one typed request; the daemon resolves its selection once,
 //!   so every client gets the same rows, count and grants for it;
 //! - a retry with the same request identity returns the committed result and
-//!   writes nothing again, and an MCP call without one gets a stable identity;
+//!   writes nothing again. Unnamed additions and state changes differ on retry;
 //! - a ready continuation repeats only the read, and the printed CLI form
 //!   runs verbatim with the original connection, deadline and arguments.
 use crate::support::daemon::{Daemon, OPERATOR, READ, client_binary};
@@ -64,7 +64,8 @@ impl World {
         std::fs::write(&history, text).unwrap();
         let staged = self.daemon.call(
             OPERATOR,
-            json!({"method":"stage","path":[history],"parser":["zsh"],"follow":true}),
+            "stage",
+            json!({"path":[history],"parser":["zsh"],"follow":true}),
         );
         assert_eq!(staged["result"], "ok", "{staged}");
     }
@@ -140,6 +141,8 @@ impl World {
         }
         send(json!({"jsonrpc":"2.0","id":0,"method":"tools/list"}));
         let listed = receive(0);
+        let bytes = serde_json::to_vec(&listed["result"]).unwrap().len();
+        eprintln!("tools/list is {bytes} bytes");
         answers.push(listed["result"]["tools"].clone());
         answers
     }
@@ -150,10 +153,15 @@ impl World {
 /// the value and each ready request are read back from that text.
 fn answer(tool: &str, reply: &Value) -> Value {
     let result = &reply["result"];
-    assert_eq!(result["isError"], false, "{tool}: {reply}");
     if let Some(answer) = result.get("structuredContent") {
+        assert_eq!(
+            result["isError"],
+            answer["outcome"] == "error",
+            "{tool}: {reply}"
+        );
         return answer.clone();
     }
+    assert_eq!(result["isError"], false, "{tool}: {reply}");
     let text = result["content"][0]["text"].as_str().unwrap();
     let value = serde_json::Deserializer::from_str(text)
         .into_iter::<Value>()
@@ -319,27 +327,38 @@ async fn every_moved_read_command_has_a_line() {
         assert_eq!(gap["state"], "unknown");
     }
 
-    // The tool list offers none of the removed tools.
-    let tools: Vec<_> = answers[9]
+    // Check discovery as it arrives over stdio, including the schema and
+    // descriptions that contribute to every client's context.
+    let description = |name: &str| {
+        answers[9]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .unwrap()["description"]
+            .as_str()
+            .unwrap()
+    };
+    let read = description("sinex_read");
+    let write = description("sinex_write");
+    assert!(read.contains("library_collection(collection?)"), "{read}");
+    assert!(!read.contains("library_curate"));
+    assert!(write.contains("library_curate(writes)"), "{write}");
+    for act in ["untag", "define_property", "uncollect", "withdraw", "undo"] {
+        assert!(
+            write.split([',', ' ', '.']).any(|word| word == act),
+            "{act}"
+        );
+    }
+    // No command has an independent tool or a second schema.
+    let mut tools: Vec<_> = answers[9]
         .as_array()
         .unwrap()
         .iter()
-        .map(|tool| tool["name"].as_str().unwrap().to_owned())
+        .map(|tool| tool["name"].as_str().unwrap())
         .collect();
-    for moved in [
-        "recall",
-        "context",
-        "show",
-        "follow",
-        "kinds",
-        "fields",
-        "query-list",
-        "query-complete",
-        "sources-discover",
-        "gaps",
-    ] {
-        assert!(!tools.contains(&format!("sinex_{moved}")), "{tools:?}");
-    }
+    tools.sort_unstable();
+    assert_eq!(tools, ["sinex_act", "sinex_read", "sinex_write"]);
 
     // `follow` is `read --follow`: a later matching row arrives once.
     let mut follow = devkit::daemon::Daemon::spawn(
@@ -395,19 +414,119 @@ async fn every_moved_read_command_has_a_line() {
     assert_eq!(when.as_second(), FIRST + 180, "{row}");
 }
 
+/// Compare the application data. The two calls can have distinct request
+/// identities, clocks and commit positions while background derivations run.
+#[devkit::test]
+async fn command_families_share_answers_and_refusals_across_cli_and_mcp() {
+    let world = World::start().await;
+    let commands = [
+        ("sinex_read", "analysis-catalog", json!({}), "metrics"),
+        ("sinex_read", "forecast-report", json!({}), "report"),
+        ("sinex_read", "library-collection", json!({}), "collections"),
+        ("sinex_read", "comparisons", json!({}), "rows"),
+        ("sinex_read", "stage-list", json!({}), "stages"),
+        (
+            "sinex_write",
+            "watch list",
+            json!({"action":"list"}),
+            "rows",
+        ),
+        (
+            "sinex_write",
+            "privacy-rules --history",
+            json!({"history":true}),
+            "rules",
+        ),
+    ];
+    let mut calls: Vec<_> = commands.iter().map(|(tool, line, arguments, _)| {
+        let operation = line.split_whitespace().next().unwrap().replace('-', "_");
+        (*tool, json!({"operation":operation,"arguments":arguments,"format":"json","deadline":null}))
+    }).collect();
+    let page = world.line(OPERATOR, &["events where event_type = command.imported"]);
+    let reference = format!("sinex:ev/{}", rows(&page)[0]["id"].as_str().unwrap());
+    calls.push(("sinex_write", json!({"operation":"same","arguments":{"a":reference,"b":reference},"format":"json","deadline":null})));
+    let answers = world.mcp(OPERATOR, &calls);
+    for ((_, args, _, field), mcp) in commands.iter().zip(&answers) {
+        let line = world.line(OPERATOR, &args.split_whitespace().collect::<Vec<_>>());
+        assert_eq!(line["outcome"], "ok", "{args:?}: {line}");
+        assert_eq!(mcp["outcome"], "ok", "{args:?}: {mcp}");
+        assert!(!line["value"][*field].is_null(), "{args:?}: {line}");
+        assert_eq!(line["value"][*field], mcp["value"][*field], "{args:?}");
+    }
+    let refused = world
+        .cli(OPERATOR)
+        .args(["--json", "same", &reference, &reference])
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    let line: Value = serde_json::from_slice(&refused.stdout).unwrap();
+    let mcp = &answers[commands.len()];
+    assert_eq!(line["outcome"], "error", "{line}");
+    assert_eq!(mcp["outcome"], "error", "{mcp}");
+    assert!(
+        line["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("two different records"),
+        "{line}"
+    );
+    assert_eq!(line["error"]["kind"], mcp["error"]["kind"]);
+    assert_eq!(line["error"]["message"], mcp["error"]["message"]);
+}
+
 #[devkit::test]
 async fn mcp_retry_without_request_id_writes_once() {
     let world = World::start().await;
     let save = json!({"arguments":{"selection":"events","steps":[{"verb":"save","name":"synthetic-retry"}]},"deadline":null});
     // Two servers, as a client that lost the first reply and retried.
     let first = world.mcp(OPERATOR, &[("sinex_write", save.clone())]);
-    let retried = world.mcp(OPERATOR, &[("sinex_write", save)]);
+    let retried = world.mcp(OPERATOR, &[("sinex_write", save.clone())]);
     assert_eq!(first[0]["outcome"], "ok", "{}", first[0]);
     let receipt = &first[0]["value"]["steps"][0]["outcome"];
     assert_eq!(receipt["status"], "done", "{}", first[0]);
     assert_eq!(&retried[0]["value"]["steps"][0]["outcome"], receipt);
     let saved = world.line(READ, &["events where event_type = query.saved", "read"]);
     assert_eq!(saved["value"]["population"]["total"], 1, "{saved}");
+
+    // A changed definition and then the original definition are two
+    // real edits. Reusing the first receipt here would lose the second.
+    let mut edit = save.clone();
+    edit["arguments"]["selection"] = json!("events where event_type = command.imported");
+    let answers = world.mcp(OPERATOR, &[("sinex_write", edit), ("sinex_write", save)]);
+    for answer in &answers[..2] {
+        let outcome = &answer["value"]["steps"][0]["outcome"];
+        assert_eq!(outcome["status"], "done", "{answer}");
+        assert_ne!(
+            outcome["reply"]["reply"]["event"],
+            receipt["reply"]["reply"]["event"]
+        );
+    }
+    let current = world.line(OPERATOR, &["events where event_type = query.saved", "read"]);
+    assert_eq!(current["value"]["population"]["total"], 1, "{current}");
+    assert_eq!(
+        rows(&current)[0]["id"],
+        answers[1]["value"]["steps"][0]["outcome"]["reply"]["reply"]["event"]
+    );
+}
+
+#[devkit::test]
+async fn implicit_mcp_note_keeps_its_receipt_across_reconnect() {
+    let world = World::start().await;
+    let note = json!({"arguments":{"steps":[{"verb":"note","text":"synthetic observation"}]},"format":"json","deadline":null});
+    let first = world.mcp(OPERATOR, &[("sinex_act", note.clone())]);
+    let again = world.mcp(OPERATOR, &[("sinex_act", note)]);
+    assert_eq!(
+        first[0]["value"]["steps"][0]["outcome"]["status"], "done",
+        "{}",
+        first[0]
+    );
+    assert_eq!(again[0]["value"]["repeat"], true);
+    assert_eq!(first[0]["value"]["steps"], again[0]["value"]["steps"]);
+    let notes = world.line(
+        OPERATOR,
+        &["events where event_type = operator.mark", "read"],
+    );
+    assert_eq!(notes["value"]["population"]["total"], 1, "{notes}");
 }
 
 /// Run a printed `next:` line exactly as shown, with this build's client.
@@ -689,5 +808,132 @@ async fn topic_recall_keeps_search_order_and_grants() {
         } else {
             assert!(!text.contains("synthetic one"), "{text}");
         }
+    }
+}
+
+/// Identical acts can be new decisions. Only a caller-supplied identity
+/// makes a later call a retry after the item has changed.
+#[devkit::test]
+async fn mcp_curation_repeats_a_receipt_only_for_an_explicit_request_id() {
+    use sinex_model::event_types::library::{item_id, item_key};
+
+    let world = World::start().await;
+    let root = world.daemon.root().join("media");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("note.txt"), "synthetic note").unwrap();
+    std::fs::write(root.join("other.txt"), "another item").unwrap();
+    let added = world
+        .daemon
+        .call(OPERATOR, "library_add", json!({"path":root}));
+    let item = item_id(&item_key(
+        "fixture",
+        added["root"].as_str().unwrap(),
+        "note.txt",
+    ));
+    let curate = |act: &str| {
+        json!({
+            "operation": "library_curate", "format": "json", "deadline": null,
+            "arguments": {"writes":[{"act":act, "target":{"item":item}, "tag":"blue"}]}
+        })
+    };
+    let tag = curate("tag");
+    let mut named = curate("untag");
+    named["request_id"] = json!("remove-blue");
+    let answers = world.mcp(
+        OPERATOR,
+        &[
+            ("sinex_write", tag.clone()),
+            ("sinex_write", curate("untag")),
+            ("sinex_write", tag.clone()),
+            ("sinex_write", named.clone()),
+            ("sinex_write", tag),
+        ],
+    );
+    for answer in &answers[..5] {
+        assert_eq!(answer["outcome"], "ok", "{answer}");
+        assert_ne!(answer["value"]["repeat"], true, "{answer}");
+        assert_eq!(answer["value"]["written"].as_array().unwrap().len(), 1);
+    }
+    assert_ne!(
+        answers[0]["value"]["request"],
+        answers[2]["value"]["request"]
+    );
+    assert_eq!(answers[3]["value"]["request"], "remove-blue");
+
+    // A reconnect must retrieve the old removal without undoing the new tag.
+    let retried = world.mcp(OPERATOR, &[("sinex_write", named)]);
+    let receipt = &retried[0]["value"];
+    assert_eq!(receipt["repeat"], true, "{}", retried[0]);
+    assert_eq!(receipt["written"], answers[3]["value"]["written"]);
+    let shown = world
+        .daemon
+        .call(OPERATOR, "library_item", json!({"item":item}));
+    assert_eq!(shown["tags"][0]["tag"], "blue", "{shown}");
+    assert_eq!(shown["tags"][0]["state"], "applies", "{shown}");
+    let records = world
+        .daemon
+        .rows(OPERATOR, "events where event_type = library.curation");
+    assert_eq!(records["rows"].as_array().unwrap().len(), 5, "{records}");
+
+    // Simulate losing a reply by submitting the same unnamed act twice.
+    let answers = world.mcp(
+        OPERATOR,
+        &[
+            ("sinex_write", curate("untag")),
+            ("sinex_write", curate("untag")),
+            ("sinex_write", curate("reject")),
+            ("sinex_write", curate("reject")),
+            ("sinex_write", curate("tag")),
+            ("sinex_write", curate("tag")),
+        ],
+    );
+    for pair in answers[..6].as_chunks::<2>().0 {
+        let first = &pair[0]["value"];
+        let again = &pair[1]["value"];
+        assert!(!first["written"].as_array().unwrap().is_empty(), "{pair:?}");
+        assert_ne!(again["request"], first["request"]);
+        assert_eq!(again["written"], json!([]), "{pair:?}");
+    }
+
+    let other = item_id(&item_key(
+        "fixture",
+        added["root"].as_str().unwrap(),
+        "other.txt",
+    ));
+    let batch = |act: &str| {
+        json!({
+            "operation":"library_curate", "format":"json", "deadline":null,
+            "arguments":{"writes":[
+                {"act":act,"target":{"item":item},"tag":"green"},
+                {"act":act,"target":{"item":other},"tag":"green"}
+            ]}
+        })
+    };
+    let answers = world.mcp(
+        OPERATOR,
+        &[
+            ("sinex_write", batch("tag")),
+            ("sinex_write", batch("untag")),
+            ("sinex_write", batch("tag")),
+            ("sinex_write", batch("tag")),
+        ],
+    );
+    for (answer, count) in answers[..4].iter().zip([2, 2, 2, 0]) {
+        assert_eq!(answer["outcome"], "ok", "{answer}");
+        assert_ne!(answer["value"]["repeat"], true, "{answer}");
+        assert_eq!(answer["value"]["written"].as_array().unwrap().len(), count);
+    }
+    for id in [item, other] {
+        let shown = world
+            .daemon
+            .call(OPERATOR, "library_item", json!({"item":id}));
+        assert!(
+            shown["tags"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|tag| tag["tag"] == "green" && tag["state"] == "applies"),
+            "{shown}"
+        );
     }
 }

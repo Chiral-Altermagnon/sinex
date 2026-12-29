@@ -55,15 +55,16 @@ use serde_json::Value;
 use sinex_derivations::{
     AnyKeyed, AnyPerEvent, ComputationError, Env, Input, KeyView, Reads, Wait,
 };
+use sinex_model::batch::{
+    ComputedKey, DerivedScope, ReadMark, RefusedInput, RefusedWork, Selection,
+};
 use sinex_model::derivation::{InputQuery, InputRange};
 use sinex_model::time_settings::TimeSettings;
 use sinex_model::{Batch, BatchKind, Event, ReadingOrder, RecordOutcome, RunId, Timestamp};
 use sinex_store::blobs::Blobs;
 use sinex_store::derivations;
 use sinex_store::registry::{self, Derivation};
-use sinex_store::{
-    ComputedKey, DerivedScope, ReadMark, RefusedInput, RefusedWork, material_bytes, runs,
-};
+use sinex_store::{material_bytes, runs};
 use sqlx::{Connection, PgConnection};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -130,9 +131,26 @@ impl Catalog {
         Self::with_readers(configuration, false, pdf_reader, engine)
     }
 
-    /// The build's declarations, independent of installed readers and rules.
-    pub(crate) fn declared() -> Self {
-        Self::with_readers(&Default::default(), true, None, None).expect("empty rules are valid")
+    /// Catalog generation includes unconfigured rules and never probes local tools.
+    pub(crate) fn declared(configuration: &sinex_derivations::Configuration) -> Result<Self> {
+        Self::with_readers(configuration, true, None, None)
+    }
+
+    /// The daemon, offline operations and catalog generation all consume the
+    /// same profiles. Only an explicitly supplied file must name every switch.
+    pub(crate) fn load(
+        path: Option<&std::path::Path>,
+        build: fn(&sinex_derivations::Configuration) -> Result<Self>,
+    ) -> Result<(crate::binding_runner::Config, Self)> {
+        let config = path
+            .map(crate::binding_runner::Config::load)
+            .transpose()?
+            .unwrap_or_default();
+        let catalog = build(&config.derivation_configuration())?;
+        if path.is_some() {
+            config.validate_derivations(&catalog.built_names())?;
+        }
+        Ok((config, catalog))
     }
 
     fn with_readers(
@@ -213,7 +231,7 @@ pub(crate) struct DerivationRunner {
     keyed: Vec<Arc<dyn AnyKeyed>>,
     per_event: Vec<Arc<dyn AnyPerEvent>>,
     /// The content store, for per-event derivations that read stored bytes.
-    blobs: Option<Blobs>,
+    bytes: EventBytes,
     /// Rank of each keyed and per-event derivation, by name: 0 for those
     /// reading only captured events, one more than the highest rank of any
     /// derivation producing an input.
@@ -231,12 +249,6 @@ pub(crate) struct DerivationRunner {
     previous_orders: Option<BTreeMap<String, i64>>,
     /// Where each per-event derivation's last pass that found no input ended.
     empty_passes: BTreeMap<String, EmptyPass>,
-    /// The material whose members the current pass is reading. Consecutive
-    /// inputs usually cite members of one material; reloading its manifest
-    /// and chunk list per member made a material's pass quadratic.
-    member_material: Option<MemberMaterial>,
-    /// How many material manifests member reads have loaded.
-    pub(crate) material_loads: usize,
     pub counts: BTreeMap<String, Counts>,
     /// The counts as of the last finished pass, for the telemetry sampler.
     published: tokio::sync::watch::Sender<BTreeMap<String, Counts>>,
@@ -311,7 +323,7 @@ impl DerivationRunner {
         let mut runner = Self {
             keyed,
             per_event,
-            blobs: None,
+            bytes: EventBytes::default(),
             ranks,
             clock: None,
             time_settings,
@@ -321,8 +333,7 @@ impl DerivationRunner {
             build,
             previous_orders: None,
             empty_passes: BTreeMap::new(),
-            member_material: None,
-            material_loads: 0,
+
             counts: BTreeMap::new(),
             published,
         };
@@ -362,7 +373,7 @@ impl DerivationRunner {
                                 run: RunId::new(),
                                 kind: BatchKind::Derived {
                                     derivation: producer.clone(),
-                                    scope: DerivedScope::Forget.to_value(),
+                                    scope: DerivedScope::Forget,
                                 },
                                 records: vec![],
                                 archive: vec![],
@@ -396,7 +407,7 @@ impl DerivationRunner {
     async fn find_keys(
         &mut self,
         name: &str,
-        range: Option<(Timestamp, Timestamp)>,
+        range: Option<derivations::InputTimes>,
     ) -> Result<(Vec<Value>, usize)> {
         let env = self.env();
         let d = self
@@ -415,10 +426,10 @@ impl DerivationRunner {
         let mut after_time = None;
         let mut inputs_read = 0;
         loop {
+            let mut snapshot = self.read.begin().await?;
+            sinex_store::query::read_one_snapshot(&mut snapshot).await?;
             let page = if let Some(range) = range {
-                let mut snapshot = self.read.begin().await?;
-                sinex_store::query::read_one_snapshot(&mut snapshot).await?;
-                let page = derivations::inputs_in_time_range(
+                derivations::inputs_in_time_range(
                     &mut snapshot,
                     &types,
                     range,
@@ -426,19 +437,19 @@ impl DerivationRunner {
                     ROWS_PER_PAGE,
                     sinex_store::PAGE_BYTES,
                 )
-                .await?;
-                snapshot.commit().await?;
-                page
-            } else {
-                derivations::after_seq(
-                    &mut self.read,
-                    &types,
-                    after,
-                    ROWS_PER_PAGE,
-                    sinex_store::PAGE_BYTES,
-                )
                 .await?
+            } else {
+                derivations::InputStream::Admissions
+                    .page(
+                        &mut snapshot,
+                        &types,
+                        after,
+                        ROWS_PER_PAGE,
+                        sinex_store::PAGE_BYTES,
+                    )
+                    .await?
             };
+            snapshot.commit().await?;
             let Some(last) = page.last() else { break };
             after = derivations::Cursor::past(last);
             after_time = last.event.ts_orig.at.map(|at| (at, last.commit_seq));
@@ -482,7 +493,7 @@ impl DerivationRunner {
             run: self.run_of(name)?,
             kind: BatchKind::Derived {
                 derivation: name.to_owned(),
-                scope: DerivedScope::Inputs { inputs }.to_value(),
+                scope: DerivedScope::Inputs { inputs },
             },
             records: vec![],
             archive: vec![],
@@ -528,7 +539,7 @@ impl DerivationRunner {
         Ok(Self {
             keyed,
             per_event,
-            blobs: None,
+            bytes: EventBytes::default(),
             ranks: BTreeMap::new(),
             clock: None,
             time_settings,
@@ -538,8 +549,7 @@ impl DerivationRunner {
             build,
             previous_orders: Some(BTreeMap::new()),
             empty_passes: BTreeMap::new(),
-            member_material: None,
-            material_loads: 0,
+
             counts: BTreeMap::new(),
             published: tokio::sync::watch::Sender::new(BTreeMap::new()),
         })
@@ -548,7 +558,7 @@ impl DerivationRunner {
     /// The content store per-event derivations read stored bytes from.
     #[must_use]
     pub(crate) fn with_blobs(mut self, blobs: Blobs) -> Self {
-        self.blobs = Some(blobs);
+        self.bytes.blobs = Some(blobs);
         self
     }
 
@@ -559,7 +569,7 @@ impl DerivationRunner {
     pub(crate) async fn recompute_all(
         &mut self,
         name: &str,
-        range: Option<(Timestamp, Timestamp)>,
+        range: Option<derivations::InputTimes>,
     ) -> Result<RecomputedKeys> {
         self.recompute(name, range, None).await
     }
@@ -570,7 +580,7 @@ impl DerivationRunner {
     async fn recompute(
         &mut self,
         name: &str,
-        range: Option<(Timestamp, Timestamp)>,
+        range: Option<derivations::InputTimes>,
         settles: Option<uuid::Uuid>,
     ) -> Result<RecomputedKeys> {
         let _lock: tokio::sync::OwnedMutexGuard<()> = self.writer.lock_derivations().await;
@@ -603,8 +613,7 @@ impl DerivationRunner {
                     scope: DerivedScope::Recompute {
                         keys: chunk.to_vec(),
                         settles: settles.filter(|_| index == last),
-                    }
-                    .to_value(),
+                    },
                 },
                 records: vec![],
                 archive: vec![],
@@ -810,7 +819,7 @@ impl DerivationRunner {
                 let done = self.per_event_pass(index, env).await;
                 // Held bytes belong to one pass; a removed material's
                 // location must not outlive it while the runner idles.
-                self.member_material = None;
+                self.bytes.member_material = None;
                 work += done?;
             }
         }
@@ -819,7 +828,7 @@ impl DerivationRunner {
 
     async fn per_event_pass(&mut self, index: usize, env: &Env) -> Result<usize> {
         let _lock: tokio::sync::OwnedMutexGuard<()> = self.writer.lock_derivations().await;
-        let d = &self.per_event[index];
+        let d = self.per_event[index].clone();
         let name = d.name();
         let version = d.version();
         let types: Vec<String> = d.inputs_types().iter().map(|s| (*s).to_owned()).collect();
@@ -833,15 +842,16 @@ impl DerivationRunner {
         sinex_store::query::initialize_calendar(&mut self.read).await?;
         let mut snapshot = self.read.begin().await?;
         sinex_store::query::read_one_snapshot(&mut snapshot).await?;
-        let read = ReadMark::now(&mut snapshot).await?;
-        let events = derivations::after_seq(
-            &mut snapshot,
-            &types,
-            position,
-            EVENTS_PER_PASS,
-            sinex_store::PAGE_BYTES,
-        )
-        .await?;
+        let read = sinex_store::admission::read_mark(&mut snapshot).await?;
+        let events = derivations::InputStream::Changes
+            .page(
+                &mut snapshot,
+                &types,
+                position,
+                EVENTS_PER_PASS,
+                sinex_store::PAGE_BYTES,
+            )
+            .await?;
         let last = events.last().map(|c| c.commit_seq);
         let ids: Vec<_> = events.iter().map(|c| c.event.id.0).collect();
         let refused = derivations::refused_inputs(&mut snapshot, name, &ids).await?;
@@ -879,7 +889,11 @@ impl DerivationRunner {
             let outputs = if refused.contains(&c.event.id.0) {
                 None
             } else {
-                match self.compute_event(index, &c.event, env).await? {
+                let bytes = self
+                    .bytes
+                    .load(&mut self.read, d.reads(&c.event), &c.event)
+                    .await;
+                match compute_event(d.as_ref(), &c.event, env, bytes)? {
                     Computation::Outputs(derived) => {
                         let start = batch.outputs.len();
                         for mut event in derived {
@@ -953,8 +967,7 @@ impl DerivationRunner {
                     position: position.seq,
                     after: position.after,
                     read,
-                }
-                .to_value(),
+                },
             },
             records: vec![RecordOutcome::Events {
                 location: None,
@@ -1022,107 +1035,6 @@ impl DerivationRunner {
         Ok(())
     }
 
-    /// Production and trials classify the same byte reads and reader failures.
-    /// Only a completed calculation can advance progress or finish a trial.
-    async fn compute_event(
-        &mut self,
-        index: usize,
-        event: &Event,
-        env: &Env,
-    ) -> Result<Computation<Vec<Event>>> {
-        let reads = self.per_event[index].reads(event);
-        let bytes = self.bytes_of(reads, event).await;
-        let d = &self.per_event[index];
-        let result = bytes.map_err(ComputationError::from).and_then(|bytes| {
-            let input = Input {
-                event,
-                bytes: bytes.as_deref(),
-            };
-            off_worker(|| d.derive(input, env))
-        });
-        match result {
-            Ok(outputs) => Ok(Computation::Outputs(outputs)),
-            Err(error @ ComputationError::Unavailable(_)) => {
-                let safe = ComputationError::Unavailable(error.failure_reason());
-                Err(Error::from(safe).within(d.name()))
-            }
-            Err(error) => Ok(Computation::Refused(error.failure_reason())),
-        }
-    }
-
-    /// The stored bytes selected by the derivation for this event.
-    async fn bytes_of(&mut self, reads: Reads, event: &Event) -> Result<Option<Vec<u8>>> {
-        match reads {
-            Reads::Nothing => Ok(None),
-            Reads::Material => self.material_of(event).await.map(Some),
-            Reads::Member => self.member_of(event).await.map(Some),
-            Reads::Blob(field) => {
-                let Some(blob) = event.payload.get(field).and_then(Value::as_str) else {
-                    return Ok(None);
-                };
-                let blobs = self.blobs.as_ref().ok_or_else(|| {
-                    Error::not_configured("no content store was given to the runner")
-                })?;
-                if !material_bytes::blob_stored(&mut self.read, blob).await? {
-                    return Ok(None);
-                }
-                let located = blobs.locate(&mut self.read, blob).await?;
-                off_worker(|| blobs.read(&located))
-                    .map(Some)
-                    .map_err(Error::from)
-            }
-        }
-    }
-
-    /// The stored bytes of the material `event` cites.
-    async fn material_of(&mut self, event: &Event) -> Result<Vec<u8>> {
-        let sinex_model::Origin::Record { location, .. } = &event.origin else {
-            return Err(Error::internal("a derived event cites no material"));
-        };
-        let blobs = self
-            .blobs
-            .as_ref()
-            .ok_or_else(|| Error::not_configured("no content store was given to the runner"))?;
-        let blob = material_bytes::material_blob(&mut self.read, location.material)
-            .await?
-            .ok_or_else(|| Error::not_found("its material is not stored"))?;
-        let located = blobs.locate(&mut self.read, &blob).await?;
-        off_worker(|| blobs.read(&located)).map_err(Error::from)
-    }
-
-    /// The bytes of the material member `event`'s record starts.
-    async fn member_of(&mut self, event: &Event) -> Result<Vec<u8>> {
-        let sinex_model::Origin::Record { location, .. } = &event.origin else {
-            return Err(Error::internal("a derived event cites no material"));
-        };
-        let blobs = self
-            .blobs
-            .as_ref()
-            .ok_or_else(|| Error::not_configured("no content store was given to the runner"))?;
-        if self
-            .member_material
-            .as_ref()
-            .is_none_or(|held| held.reference.id != location.material)
-        {
-            self.member_material = None;
-            let reference = material_bytes::reference(&mut self.read, location.material)
-                .await?
-                .ok_or_else(|| Error::not_found("its material is not stored"))?;
-            let located = blobs.locate(&mut self.read, &reference.blob).await?;
-            self.material_loads += 1;
-            self.member_material = Some(MemberMaterial { reference, located });
-        }
-        let held = self.member_material.as_ref().expect("loaded above");
-        let member = held
-            .reference
-            .manifest
-            .member_at(usize::try_from(location.record_offset).unwrap_or(usize::MAX))
-            .filter(|member| member.stream_offset == location.record_offset)
-            .ok_or_else(|| Error::not_found("its record starts no member of its material"))?;
-        off_worker(|| blobs.read_range(&held.located, member.stream_offset, member.length))
-            .map_err(Error::from)
-    }
-
     /// Run passes until one does no work.
     pub(crate) async fn catch_up(&mut self) -> Result<()> {
         self.settle_recomputes().await?;
@@ -1178,7 +1090,7 @@ impl DerivationRunner {
     pub(crate) async fn compare(
         &mut self,
         name: &str,
-        range: Option<(Timestamp, Timestamp)>,
+        range: Option<derivations::InputTimes>,
         examples: usize,
     ) -> Result<Comparison> {
         let mut cmp = Comparison {
@@ -1206,8 +1118,10 @@ impl DerivationRunner {
                     .iter()
                     .position(|d| d.name() == name)
                     .ok_or_else(|| Error::internal(format!("no derivation {name}")))?;
-                let compared = self.compare_per_event(index, &env, &mut cmp).await;
-                self.member_material = None;
+                let compared = self
+                    .compare_per_event(index, &env, &mut cmp, sinex_store::PAGE_BYTES as usize)
+                    .await;
+                self.bytes.member_material = None;
                 compared?;
                 let d = &self.per_event[index];
                 (d.spec(), "per_event", d.version())
@@ -1217,7 +1131,7 @@ impl DerivationRunner {
             id: 0,
             derivation: name.to_owned(),
             version: i64::from(version),
-            range: range.map(|(from, until)| (Some(from), Some(until))),
+            range,
             made_at: Timestamp::now(),
             keys: i64::try_from(cmp.keys)?,
             unchanged: i64::try_from(cmp.same)?,
@@ -1280,7 +1194,7 @@ impl DerivationRunner {
             } else {
                 return Err(Error::internal(format!("no derivation {name}")));
             };
-        let selection = derivations::selection::Selection {
+        let selection = Selection {
             comparison,
             operation: uuid::Uuid::now_v7(),
             actor: actor.to_owned(),
@@ -1305,7 +1219,7 @@ impl DerivationRunner {
                     run: self.run_of(name)?,
                     kind: BatchKind::Derived {
                         derivation: name.to_owned(),
-                        scope: DerivedScope::Select { selection, keys }.to_value(),
+                        scope: DerivedScope::Select { selection, keys },
                     },
                     records: vec![],
                     archive: vec![],
@@ -1389,8 +1303,7 @@ impl DerivationRunner {
                             derivation: name.to_owned(),
                             scope: DerivedScope::Switched {
                                 operation: switch.operation,
-                            }
-                            .to_value(),
+                            },
                         },
                         records: vec![],
                         archive: vec![],
@@ -1406,39 +1319,177 @@ impl DerivationRunner {
         index: usize,
         env: &Env,
         cmp: &mut Comparison,
+        pair_bytes: usize,
     ) -> Result<()> {
         let d = &self.per_event[index];
         let name = d.name();
         let inputs: Vec<String> = d.inputs_types().iter().map(|s| (*s).to_owned()).collect();
         let mut after = derivations::Cursor::default();
         loop {
-            let derived_to = derivations::cursor(&mut self.read, name).await?;
-            let page = derivations::after_seq(
-                &mut self.read,
-                &inputs,
-                after,
-                EVENTS_PER_PASS,
-                sinex_store::PAGE_BYTES,
-            )
-            .await?;
-            let Some(last) = page.last() else {
-                return Ok(());
-            };
-            after = derivations::Cursor::past(last);
-            self.member_material = None;
+            let mut snapshot = self.read.begin().await?;
+            sinex_store::query::read_one_snapshot(&mut snapshot).await?;
+            let derived_to = derivations::cursor(&mut snapshot, name).await?;
+            let page = derivations::InputStream::Admissions
+                .page(
+                    &mut snapshot,
+                    &inputs,
+                    after,
+                    EVENTS_PER_PASS,
+                    sinex_store::PAGE_BYTES,
+                )
+                .await?;
+            let behind = derivations::behind(&mut snapshot, derived_to, &page).await?;
+            self.bytes.member_material = None;
+            let mut pairs = Vec::new();
+            let mut size = 0;
             for row in page {
-                let result = self.compute_event(index, &row.event, env).await?;
-                if let Some(outputs) = cmp.account(derived_to.before(&row), result) {
-                    let old =
-                        derivations::children_outputs(&mut self.read, name, row.event.id).await?;
+                let old = derivations::children_outputs(&mut snapshot, name, row.event.id).await?;
+                let bytes = self
+                    .bytes
+                    .load(&mut snapshot, d.reads(&row.event), &row.event)
+                    .await;
+                // The input page bounds event payloads only. Charge stored
+                // children and external bytes too, admitting one large pair.
+                size += old.iter().map(|e| payload_bytes(&e.payload)).sum::<usize>();
+                if let Ok(Some(data)) = &bytes {
+                    size += data.len();
+                }
+                after = derivations::Cursor::past(&row);
+                pairs.push((row.event, bytes, old));
+                if size >= pair_bytes {
+                    break;
+                }
+            }
+            snapshot.commit().await?;
+            if pairs.is_empty() {
+                return Ok(());
+            }
+            for (event, bytes, old) in pairs {
+                let result = compute_event(d.as_ref(), &event, env, bytes)?;
+                if let Some(outputs) = cmp.account(behind.contains(&event.id.0), result) {
                     cmp.outputs(
-                        &serde_json::json!({"input": row.event.id}),
+                        &serde_json::json!({"input": event.id}),
                         old.iter().map(comparison::event_value),
                         &outputs,
                     );
                 }
             }
         }
+    }
+}
+
+/// Classify reader failures identically in production and trials.
+fn compute_event(
+    d: &dyn AnyPerEvent,
+    event: &Event,
+    env: &Env,
+    bytes: Result<Option<Vec<u8>>>,
+) -> Result<Computation<Vec<Event>>> {
+    let result = bytes.map_err(ComputationError::from).and_then(|bytes| {
+        let input = Input {
+            event,
+            bytes: bytes.as_deref(),
+        };
+        off_worker(|| d.derive(input, env))
+    });
+    match result {
+        Ok(outputs) => Ok(Computation::Outputs(outputs)),
+        Err(error @ ComputationError::Unavailable(_)) => {
+            let safe = ComputationError::Unavailable(error.failure_reason());
+            Err(Error::from(safe).within(d.name()))
+        }
+        Err(error) => Ok(Computation::Refused(error.failure_reason())),
+    }
+}
+
+#[derive(Default)]
+struct EventBytes {
+    blobs: Option<Blobs>,
+    /// The material whose members the current pass is reading. Consecutive
+    /// inputs usually cite members of one material; reloading its manifest
+    /// and chunk list per member made a material's pass quadratic.
+    member_material: Option<MemberMaterial>,
+    /// How many material manifests member reads have loaded.
+    material_loads: usize,
+}
+
+impl EventBytes {
+    /// The stored bytes selected by the derivation for this event.
+    async fn load(
+        &mut self,
+        read: &mut PgConnection,
+        reads: Reads,
+        event: &Event,
+    ) -> Result<Option<Vec<u8>>> {
+        match reads {
+            Reads::Nothing => Ok(None),
+            Reads::Material => self.material_of(read, event).await.map(Some),
+            Reads::Member => self.member_of(read, event).await.map(Some),
+            Reads::Blob(field) => {
+                let Some(blob) = event.payload.get(field).and_then(Value::as_str) else {
+                    return Ok(None);
+                };
+                let blobs = self.blobs.as_ref().ok_or_else(|| {
+                    Error::not_configured("no content store was given to the runner")
+                })?;
+                if !material_bytes::blob_stored(read, blob).await? {
+                    return Ok(None);
+                }
+                let located = blobs.locate(read, blob).await?;
+                off_worker(|| blobs.read(&located))
+                    .map(Some)
+                    .map_err(Error::from)
+            }
+        }
+    }
+
+    /// The stored bytes of the material `event` cites.
+    async fn material_of(&mut self, read: &mut PgConnection, event: &Event) -> Result<Vec<u8>> {
+        let sinex_model::Origin::Record { location, .. } = &event.origin else {
+            return Err(Error::internal("a derived event cites no material"));
+        };
+        let blobs = self
+            .blobs
+            .as_ref()
+            .ok_or_else(|| Error::not_configured("no content store was given to the runner"))?;
+        let blob = material_bytes::material_blob(read, location.material)
+            .await?
+            .ok_or_else(|| Error::not_found("its material is not stored"))?;
+        let located = blobs.locate(read, &blob).await?;
+        off_worker(|| blobs.read(&located)).map_err(Error::from)
+    }
+
+    /// The bytes of the material member `event`'s record starts.
+    async fn member_of(&mut self, read: &mut PgConnection, event: &Event) -> Result<Vec<u8>> {
+        let sinex_model::Origin::Record { location, .. } = &event.origin else {
+            return Err(Error::internal("a derived event cites no material"));
+        };
+        let blobs = self
+            .blobs
+            .as_ref()
+            .ok_or_else(|| Error::not_configured("no content store was given to the runner"))?;
+        if self
+            .member_material
+            .as_ref()
+            .is_none_or(|held| held.reference.id != location.material)
+        {
+            self.member_material = None;
+            let reference = material_bytes::reference(read, location.material)
+                .await?
+                .ok_or_else(|| Error::not_found("its material is not stored"))?;
+            let located = blobs.locate(read, &reference.blob).await?;
+            self.material_loads += 1;
+            self.member_material = Some(MemberMaterial { reference, located });
+        }
+        let held = self.member_material.as_ref().expect("loaded above");
+        let member = held
+            .reference
+            .manifest
+            .member_at(usize::try_from(location.record_offset).unwrap_or(usize::MAX))
+            .filter(|member| member.stream_offset == location.record_offset)
+            .ok_or_else(|| Error::not_found("its record starts no member of its material"))?;
+        off_worker(|| blobs.read_range(&held.located, member.stream_offset, member.length))
+            .map_err(Error::from)
     }
 }
 
@@ -1661,8 +1712,7 @@ async fn admit_refusals(
                         position: position.map(|cursor| cursor.seq),
                         after: position.and_then(|cursor| cursor.after),
                         read,
-                    }
-                    .to_value(),
+                    },
                 },
                 records: vec![],
                 archive: vec![],
@@ -1824,7 +1874,7 @@ impl KeyComputation<'_> {
             run: self.run,
             kind: BatchKind::Derived {
                 derivation: name.to_owned(),
-                scope: scope.to_value(),
+                scope,
             },
             records,
             archive: vec![],
@@ -1836,7 +1886,11 @@ impl KeyComputation<'_> {
                 // The full transaction rolled back. Diagnose complete keys,
                 // never individual outputs of a key. Ordinary batches retain
                 // one write and do not clone their payloads for this path.
-                let DerivedScope::Keys { keys, .. } = &scope else {
+                let BatchKind::Derived {
+                    scope: DerivedScope::Keys { keys, .. },
+                    ..
+                } = &batch.kind
+                else {
                     unreachable!()
                 };
                 let mut out = sinex_store::Outcome::default();
@@ -1869,8 +1923,7 @@ impl KeyComputation<'_> {
                                 keys: vec![key.clone()],
                                 read,
                                 replaces_at_most: Some(replaces_at_most),
-                            }
-                            .to_value(),
+                            },
                         },
                         records: vec![record.clone()],
                         archive: vec![],
@@ -1926,20 +1979,21 @@ impl KeyComputation<'_> {
                 Err(WriteError::ArchiveFirst(outputs)) => outputs,
                 answer => return answer,
             };
-            let BatchKind::Derived { derivation, scope } = &batch.kind else {
-                unreachable!("a batch of keys is derived")
-            };
-            let Ok(DerivedScope::Keys {
-                keys,
-                replaces_at_most,
-                ..
-            }) = serde_json::from_value(scope.clone())
+            let BatchKind::Derived {
+                derivation,
+                scope:
+                    DerivedScope::Keys {
+                        keys,
+                        replaces_at_most,
+                        ..
+                    },
+            } = &batch.kind
             else {
                 unreachable!("only a batch of keys is told to archive first")
             };
             let replacing: Vec<_> = keys
-                .into_iter()
-                .map(|key| (key.key, key.dirty_seq))
+                .iter()
+                .map(|key| (key.key.clone(), key.dirty_seq))
                 .collect();
             archive_outputs(
                 self.writer,
@@ -1985,8 +2039,7 @@ async fn archive_outputs(
                             outputs: part.to_vec(),
                             replacing: replacing.to_vec(),
                             switch,
-                        }
-                        .to_value(),
+                        },
                     },
                     records: vec![],
                     archive: vec![],
@@ -2056,7 +2109,7 @@ async fn compute_segment(
         records: Vec::new(),
         outputs: 0,
         bytes: 0,
-        read: ReadMark::now(&mut *conn).await?,
+        read: sinex_store::admission::read_mark(&mut *conn).await?,
         position: derivations::head(&mut *conn).await?,
     };
     // Keys with exact inputs or no query first; the rest are read page by

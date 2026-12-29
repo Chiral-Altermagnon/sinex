@@ -559,6 +559,7 @@ impl Ingest {
                 },
                 records: vec![],
                 archive: vec![ArchiveRequest::Replay {
+                    offsets: None..None,
                     operation: s.operation,
                     failed_records,
                     scope: ReplayScope {
@@ -580,9 +581,11 @@ impl Ingest {
         Ok(crate::writer::ReplaySequence {
             operation: s.operation,
             actor: request.producer.clone(),
-            scope,
             root: s.root.0,
-            mode: crate::writer::ReplayMode::Producer(Box::new(request.clone())),
+            mode: crate::writer::ReplayMode::Producer {
+                ingress: Box::new(request.clone()),
+                scope,
+            },
             batches: crate::replay::prepared::Batches::ready(batches),
             check: std::sync::Arc::new(|| Ok(())),
         })

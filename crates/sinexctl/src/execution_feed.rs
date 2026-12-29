@@ -221,6 +221,10 @@ async fn next(
         } => (position, scope, Some(completion), None),
         Cursor::Snapshot { .. } => unreachable!("snapshot pages use their own command path"),
     };
+    let covered = completion
+        .as_ref()
+        .map(|marker| marker.stream_sequence)
+        .or_else(|| start.as_ref()?.last.as_ref().map(|last| last.sequence));
     let request = ConfirmedConsumer {
         after,
         completion,
@@ -256,19 +260,33 @@ async fn next(
             && consumer == subjects.consumer_name(&scope) =>
         {
             let js = jetstream::new(client.clone());
-            let consumer = js
+            let mut stream = js
                 .get_stream(stream)
                 .await
-                .map_err(|e| failure(FailureKind::NotRunning, e))?
+                .map_err(|e| failure(FailureKind::NotRunning, e))?;
+            let consumer = stream
                 .get_consumer(&consumer)
                 .await
                 .map_err(|e| failure(FailureKind::NotRunning, e))?;
-            tokio::time::timeout(
+            let answer = tokio::time::timeout(
                 TIMEOUT,
                 read_position(consumer, subjects, after, scope, instance),
             )
             .await
-            .unwrap_or_else(|_| Ok(json!({"state":"idle"})))
+            .unwrap_or_else(|_| Ok(json!({"state":"idle"})))?;
+            let held = stream
+                .info()
+                .await
+                .map_err(|e| failure(FailureKind::NotRunning, e))?
+                .state
+                .first_sequence;
+            if lost_delivery(covered, held) {
+                return Ok(json!({
+                    "state":"snapshot_required",
+                    "reason":"deliveries after the applied position have left the stream",
+                }));
+            }
+            Ok(answer)
         }
         ConfirmedConsumerReply::SnapshotRequired { .. } => Ok(json!({"state":"snapshot_required"})),
         ConfirmedConsumerReply::Gap { reason, .. } => Ok(json!({"state":"gap","reason":reason})),
@@ -281,6 +299,16 @@ async fn next(
         )),
     }
 }
+
+// Provisioning already verified the marker or snapshot boundary. It can
+// leave during the read, but the next sequence must still be in the window.
+// An empty snapshot covers no messages, so sequence one is needed.
+fn lost_delivery(covered: Option<u64>, first: u64) -> bool {
+    first > covered.unwrap_or(0).saturating_add(1)
+}
+
+#[cfg(test)]
+mod tests;
 
 async fn provision(
     client: &async_nats::Client,

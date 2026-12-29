@@ -445,16 +445,15 @@ fn a_day_adds_up_its_hours() {
     assert_eq!(a.value, Some(2.0));
 }
 
-#[devkit::test]
-fn activity_seconds_use_supported_presence_and_keep_afk_claims_as_inputs_only() {
-    use sinex_model::event_types::desktop::{PresenceInterval, PresenceSpan};
+fn presence(from: i64, to: i64) -> Event {
+    use sinex_model::event_types::desktop::PresenceInterval;
     let parent = zsh("p", T as f64);
-    let present = derived(
+    derived(
         &PresenceInterval {
             scope: "box".into(),
             day: "2024-06-15".into(),
-            started_at: at(10),
-            ended_at: at(30),
+            started_at: at(from),
+            ended_at: at(to),
             state: "present".into(),
             method: "physical".into(),
             support: vec![],
@@ -465,7 +464,46 @@ fn activity_seconds_use_supported_presence_and_keep_afk_claims_as_inputs_only() 
         "presence.intervals",
         [&parent],
     )
-    .unwrap();
+    .unwrap()
+}
+
+#[devkit::test]
+fn a_presence_interval_crossing_the_day_cut_contributes_ten_minutes_to_each_day() {
+    let env = Env::at(
+        at(86400),
+        sinex_model::time_settings::TimeSettings::new("UTC", 4, 30).unwrap(),
+    );
+    // at(0) is 08:00 UTC. The interval is 04:20–04:40.
+    let input = presence(-13200, -12000);
+    let keys = HourlyMetrics.keys_for(
+        &KeyView {
+            event_type: &input.event_type,
+            ts_orig: input.ts_orig.at,
+            payload: &input.payload,
+        },
+        &env,
+    );
+    assert_eq!(keys.len(), 2);
+    for (key, (start, end)) in keys.iter().zip([(-14400, -12600), (-12600, -10800)]) {
+        let hours = HourlyMetrics
+            .compute(key, std::slice::from_ref(&input), &env)
+            .outputs;
+        assert_eq!(hours.len(), 1);
+        let hour = hours[0].payload_as::<MetricFigure>().unwrap();
+        assert_eq!((hour.period_start, hour.period_end), (at(start), at(end)));
+        assert_eq!(hour.value, Some(600.0));
+        let days = DailyMetrics.compute(key, &hours, &env).outputs;
+        assert_eq!(
+            days[0].payload_as::<MetricFigure>().unwrap().value,
+            Some(600.0)
+        );
+    }
+}
+
+#[devkit::test]
+fn activity_seconds_use_supported_presence_and_keep_afk_claims_as_inputs_only() {
+    use sinex_model::event_types::desktop::PresenceSpan;
+    let present = presence(10, 30);
     let report = Event::build(
         &PresenceSpan {
             scope: None,
@@ -626,4 +664,38 @@ fn short_dst_day_completes() {
         .unwrap();
     assert_eq!(total.value, Some(23.0 * 3600.0));
     assert_eq!((total.period_start, total.period_end), (start, end));
+}
+
+#[devkit::test]
+fn a_command_at_the_cut_is_only_context_in_the_previous_days_fusion_margin() {
+    let env = Env::at(
+        at(86400),
+        sinex_model::time_settings::TimeSettings::new("UTC", 4, 30).unwrap(),
+    );
+    let event = command(-12600, "/", Some(0));
+    for (date, count) in [("2024-06-14", 0), ("2024-06-15", 1)] {
+        let key = MetricDayKey {
+            metric: "shell.commands".into(),
+            day: date.parse().unwrap(),
+        };
+        assert_eq!(
+            HourlyMetrics.inputs(&key, &env).unwrap().admits(&event),
+            Some(true)
+        );
+        let hours = HourlyMetrics
+            .compute(&key, std::slice::from_ref(&event), &env)
+            .outputs;
+        let days = DailyMetrics.compute(&key, &hours, &env).outputs;
+        for outputs in [&hours, &days] {
+            let totals = outputs
+                .iter()
+                .filter_map(|row| row.payload_as::<MetricFigure>())
+                .filter(|f| f.dimension.is_empty())
+                .collect::<Vec<_>>();
+            assert_eq!(totals.len(), count);
+            if let Some(total) = totals.first() {
+                assert_eq!((total.day.as_str(), total.value), (date, Some(1.0)));
+            }
+        }
+    }
 }

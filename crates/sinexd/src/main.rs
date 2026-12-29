@@ -69,6 +69,36 @@ struct Cli {
     command: Command,
 }
 
+#[derive(clap::Args)]
+struct BrokerOptions {
+    /// NATS server URL, with the daemon's user when the server requires
+    /// one (`nats://sinexd@127.0.0.1:4222`).
+    #[arg(long)]
+    nats: String,
+    /// The NATS user's password, read from this file.
+    #[arg(long)]
+    nats_password_file: Option<PathBuf>,
+    /// Subject root on the NATS server.
+    #[arg(long, default_value = "sinex")]
+    subject_root: String,
+    /// Reserved delivery window in MiB per confirmed stream. Use the same
+    /// value for run and publish. Smaller windows require more snapshots.
+    #[arg(long, default_value_t = 8192, value_parser = clap::value_parser!(u32).range(1..=8192))]
+    confirmed_mib: u32,
+}
+
+impl BrokerOptions {
+    async fn connect(&self) -> Result<async_nats::Client> {
+        sinex_source_core::nats::connect(&self.nats, self.nats_password_file.as_deref())
+            .await
+            .map_err(Error::Nats)
+    }
+
+    fn confirmed_bytes(&self) -> i64 {
+        i64::from(self.confirmed_mib) << 20
+    }
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Run the daemon. Create the schema first with `sinexd admin schema`.
@@ -78,19 +108,11 @@ enum Command {
         /// Content store directory.
         #[arg(long)]
         store: PathBuf,
-        /// NATS server URL, with the daemon's user when the server requires
-        /// one (`nats://sinexd@127.0.0.1:4222`).
-        #[arg(long)]
-        nats: String,
-        /// The NATS user's password, read from this file.
-        #[arg(long)]
-        nats_password_file: Option<PathBuf>,
         /// Operator-configured producer read grants, keyed by authenticated NATS producer name.
         #[arg(long)]
         producer_grants: Option<PathBuf>,
-        /// Subject root on the NATS server.
-        #[arg(long, default_value = "sinex")]
-        subject_root: String,
+        #[command(flatten)]
+        broker: Box<BrokerOptions>,
         #[arg(long, default_value = "localhost")]
         host: String,
         /// The API's Unix socket; default `$XDG_RUNTIME_DIR/sinex/sinexd.sock`,
@@ -124,12 +146,8 @@ enum Command {
     Publish {
         #[arg(long)]
         database: String,
-        #[arg(long)]
-        nats: String,
-        #[arg(long)]
-        nats_password_file: Option<PathBuf>,
-        #[arg(long, default_value = "sinex")]
-        subject_root: String,
+        #[command(flatten)]
+        broker: BrokerOptions,
     },
     /// Administration that needs the database but not the running daemon.
     Admin {
@@ -225,17 +243,8 @@ async fn run_derive(
     day_start: String,
     report_timings: bool,
 ) -> Result<()> {
-    let config = sources
-        .as_deref()
-        .map(binding_runner::Config::load)
-        .transpose()?;
-    let catalog = derivation_runner::Catalog::new(&config.as_ref().map_or_else(
-        Default::default,
-        binding_runner::Config::derivation_configuration,
-    ))?;
-    if let Some(config) = &config {
-        config.validate_derivations(&catalog.built_names())?;
-    }
+    let (_, catalog) =
+        derivation_runner::Catalog::load(sources.as_deref(), derivation_runner::Catalog::new)?;
     let (mut runner, writer_task) = local_runner(
         &database,
         &host,
@@ -287,25 +296,17 @@ pub(crate) fn peak_rss_mb() -> Option<f64> {
         .map(|kb| kb / 1024.0)
 }
 
-async fn publish(
-    database: &str,
-    nats: &str,
-    nats_password_file: Option<&std::path::Path>,
-    subject_root: &str,
-    report_timings: bool,
-) -> Result<()> {
+async fn publish(database: &str, broker: &BrokerOptions, report_timings: bool) -> Result<()> {
     use sqlx::Connection;
     let mut conn = sqlx::PgConnection::connect(database)
         .await
         .map_err(|e| Error::from(e).within("database"))?;
-    let client = sinex_source_core::nats::connect(nats, nats_password_file)
-        .await
-        .map_err(Error::Nats)?;
-    let js = publisher::context(client);
+    let js = publisher::context(broker.connect().await?);
     let report = publisher::publish_all(
         &mut conn,
         &js,
-        &sinex_protocol::Subjects::new(subject_root),
+        &sinex_protocol::Subjects::new(broker.subject_root.clone()),
+        broker.confirmed_bytes(),
         report_timings,
     )
     .await?;
@@ -345,10 +346,7 @@ fn effective_time_settings(
             day
         }
     };
-    Ok(sinex_model::time_settings::TimeSettings::from_parts(
-        day.zone().clone(),
-        start,
-    ))
+    Ok(sinex_model::time_settings::TimeSettings(day))
 }
 
 fn api_options(
@@ -358,7 +356,7 @@ fn api_options(
     zone: Option<String>,
     day_start: &str,
 ) -> Result<daemon::ApiOptions> {
-    let day = effective_time_settings(zone.as_deref(), day_start)?.day_setting()?;
+    let day = effective_time_settings(zone.as_deref(), day_start)?.0;
     Ok(daemon::ApiOptions {
         socket: socket.unwrap_or_else(default_socket),
         listen,
@@ -419,9 +417,7 @@ async fn run(cli: Cli) -> std::process::ExitCode {
             producer_grants,
             database,
             store,
-            nats,
-            nats_password_file,
-            subject_root,
+            broker,
             host,
             socket,
             listen,
@@ -442,9 +438,7 @@ async fn run(cli: Cli) -> std::process::ExitCode {
                         producer_grants,
                         database,
                         store,
-                        nats,
-                        nats_password_file,
-                        subject_root,
+                        broker: *broker,
                         host,
                         api,
                         sources,
@@ -460,21 +454,7 @@ async fn run(cli: Cli) -> std::process::ExitCode {
             }
             Err(e) => Err(e),
         },
-        Command::Publish {
-            database,
-            nats,
-            nats_password_file,
-            subject_root,
-        } => {
-            publish(
-                &database,
-                &nats,
-                nats_password_file.as_deref(),
-                &subject_root,
-                report_timings,
-            )
-            .await
-        }
+        Command::Publish { database, broker } => publish(&database, &broker, report_timings).await,
         Command::Admin { command } => {
             admin::run(command, class_recipient, library_cache, report_timings).await
         }

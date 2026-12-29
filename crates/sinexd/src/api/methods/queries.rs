@@ -1,10 +1,13 @@
 //! Query authoring: saved questions and moment notes.
 use super::*;
+use crate::writer::{Priority, ReadScope, RequestStep, StepRequest, unchanged_since};
 use crate::{Error, Result};
 use sinex_model::Timestamp;
 use sinex_model::event_types::query::{Mark, QueryRecord, Saved};
+use sinex_model::planned_read::{PlannedRead, Test};
 use sinex_model::query_definition::SavedQuery;
 use sinex_query::saved::parameter;
+use std::sync::Arc;
 
 impl Api {
     async fn query_authoring_connection(&self, caller: &Caller) -> Result<Conn> {
@@ -20,7 +23,6 @@ impl Api {
         caller: &Caller,
         operation: sinex_model::OperationId,
         index: usize,
-        metadata: &command_surface::RequestContext,
     ) -> Result<Value> {
         let mut conn = self.query_authoring_connection(caller).await?;
         if let Some(saved) = sinex_store::requests::step(&mut conn, operation, index).await? {
@@ -46,7 +48,7 @@ impl Api {
             by: caller.actor.into(),
             written_at: now,
         });
-        self.admit_query_record(&mut conn, caller, record, now, (operation, index, metadata))
+        self.admit_query_record(&mut conn, caller, record, now, (operation, index))
             .await
     }
 
@@ -57,7 +59,6 @@ impl Api {
         caller: &Caller,
         operation: sinex_model::OperationId,
         index: usize,
-        metadata: &command_surface::RequestContext,
     ) -> Result<Value> {
         let mut conn = self.query_authoring_connection(caller).await?;
         if let Some(saved) = sinex_store::requests::step(&mut conn, operation, index).await? {
@@ -81,6 +82,44 @@ impl Api {
         sinex_store::query::validate_saved(&mut conn, &definition, caller.actor, &context)
             .await
             .map_err(|error| Error::from(error).in_query(query))?;
+        let position = sinex_store::query::current_seq(&mut conn).await?;
+        if let Some((event, location)) =
+            sinex_store::query::matching_save(&mut conn, &definition, caller.actor).await?
+        {
+            // The observation and its receipt must still agree when the
+            // writer takes its turn, even though no reading needs replacing.
+            let mut read = PlannedRead::new(position);
+            read.read(
+                Saved::EVENT_TYPE,
+                &["name"],
+                std::slice::from_ref(&save.name),
+                Test::Equals,
+            );
+            let material = location.material;
+            let citation = format!("sinex:record/{material}/{}", location.record_offset);
+            let step = RequestStep {
+                request: StepRequest::Accepted(operation),
+                index,
+                response: Arc::new(move |_| {
+                    Ok(json!({"event": event, "material": material, "citation": citation}))
+                }),
+            };
+            crate::request_deadline::finish_read(&mut conn).await?;
+            let check = unchanged_since(
+                read,
+                ReadScope::All {
+                    conflict: "the saved question changed while checking its definition",
+                },
+            );
+            return self
+                .writer
+                .as_ref()
+                .ok_or_else(Error::no_writer)?
+                .submit_request(Priority::Live, None, step, Arc::new(|| Ok(())), Some(check))
+                .await?
+                .reply
+                .ok_or_else(|| Error::internal("a saved question has no receipt"));
+        }
         let record = QueryRecord::Saved(Saved {
             template: definition.template,
             name: save.name.clone(),
@@ -89,7 +128,7 @@ impl Api {
             by: caller.actor.into(),
             written_at: now,
         });
-        self.admit_query_record(&mut conn, caller, record, now, (operation, index, metadata))
+        self.admit_query_record(&mut conn, caller, record, now, (operation, index))
             .await
     }
 
@@ -99,11 +138,7 @@ impl Api {
         caller: &Caller,
         record: QueryRecord,
         now: Timestamp,
-        step: (
-            sinex_model::OperationId,
-            usize,
-            &command_surface::RequestContext,
-        ),
+        step: (sinex_model::OperationId, usize),
     ) -> Result<Value> {
         let writer = self.writer.as_ref().ok_or_else(Error::no_writer)?;
         let acquired =
@@ -113,11 +148,10 @@ impl Api {
             .as_ref()
             .map(|material| material.id)
             .ok_or_else(|| Error::internal("query acquisition has no material"))?;
-        let source = std::sync::Arc::new(sinex_sources::sources::query::request_source());
+        let source = Arc::new(sinex_sources::sources::query::request_source());
         let binding = format!("query.request:{}@{}", caller.actor, self.host);
-        let (operation, index, metadata) = step;
-        metadata.finish_read_phase()?;
-        let done = crate::submit::request_step(
+        let (operation, index) = step;
+        let done = crate::submit::request(
             conn,
             writer,
             &self.blobs,
@@ -125,12 +159,14 @@ impl Api {
             &binding,
             &self.host,
             acquired,
-            crate::writer::RequestStep {
-                request: crate::writer::StepRequest::Accepted(operation),
-                index,
-                response: std::sync::Arc::new(move |outcome| authored_reply(material, outcome)),
-            },
-            None,
+            crate::submit::Admission::Step(
+                RequestStep {
+                    request: StepRequest::Accepted(operation),
+                    index,
+                    response: Arc::new(move |outcome| authored_reply(material, outcome)),
+                },
+                None,
+            ),
         )
         .await?;
         if let Some(reply) = done.reply {

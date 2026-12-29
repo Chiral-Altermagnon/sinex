@@ -1,16 +1,57 @@
 //! Typed declarations for the selection-first surface. Runtime handlers bind
 //! these declarations; transports do not reconstruct another schema.
+mod domain;
 pub mod execution;
 mod steps;
 use command_surface::{
     ArgumentForm, ArgumentSpec, Deadlines, FailureKind, LatencyClass, OperationDeclarations,
-    OperationSpec, RequestOption, TextStyle, ToolFamily,
+    OperationSpec, RequestOption, TextStyle, ToolFamily, ToolText,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sinex_protocol::rows::{Rows, RowsReply};
 use std::sync::{Arc, LazyLock};
 pub use steps::steps;
+
+/// Operations with durable receipts and the writes that can take a fresh
+/// identity when the caller supplied none.
+type ReceiptPolicy = (&'static str, fn(&serde_json::Value) -> bool);
+const RECEIPTS: &[ReceiptPolicy] = &[
+    ("rows", steps::fixed_subject),
+    ("library_curate", domain::sets_state),
+    ("lifecycle", |args| {
+        matches!(args["act"].as_str(), Some("archive" | "restore" | "undo"))
+            && matches!(
+                args["scope"]["by"].as_str(),
+                Some("events" | "materials" | "operation")
+            )
+    }),
+];
+
+/// Keep the accepted identity available even when no receipt arrived.
+/// A retry can carry the ID without copying the input into an error.
+pub fn request_failure(
+    request: &command_surface::RunnableRequest,
+    mut error: command_surface::Failure,
+) -> command_surface::Failure {
+    if matches!(
+        error.kind,
+        FailureKind::Timeout
+            | FailureKind::Cancelled
+            | FailureKind::NotRunning
+            | FailureKind::Io
+            | FailureKind::Internal
+    ) && RECEIPTS.iter().any(|(name, _)| *name == request.operation)
+    {
+        let id = serde_json::json!(request.request_id);
+        let hint = error.hint.get_or_insert_default();
+        if !hint.is_empty() {
+            hint.push(' ');
+        }
+        hint.push_str(&format!("To retry this request, keep request_id {id}."));
+    }
+    error
+}
 
 /// Writes `text` to stdout as a Unix filter for the command-line program
 /// `program`: a closed reader ends the process quietly with status 141, and
@@ -108,7 +149,18 @@ struct Operations {
 }
 
 fn operations() -> &'static Operations {
-    static OPERATIONS: LazyLock<Operations> = LazyLock::new(|| {
+    static OPERATIONS: LazyLock<Operations> = LazyLock::new(|| Operations::new(false));
+    &OPERATIONS
+}
+
+/// The same operations with local writer options instead of daemon credentials.
+/// These options belong to the process and never enter a request.
+pub fn admin_declarations() -> Arc<OperationDeclarations> {
+    Operations::new(true).table
+}
+
+impl Operations {
+    fn new(admin: bool) -> Self {
         let mut producer = std::collections::BTreeSet::new();
         let mut shared_request = |name: &str, summary: &str, reason: &str| {
             producer.insert(name.to_owned());
@@ -137,12 +189,45 @@ fn operations() -> &'static Operations {
             deadlines.set(class, Some(sinex_protocol::default_deadline(class)));
         }
         let mut table = OperationDeclarations::builder("sinex", deadlines);
-        table
-            .declare_cli_global("endpoint", "daemon socket or HTTP endpoint")
-            .expect("endpoint is a calling-process option");
-        table
-            .declare_cli_global("token_file", "file holding the API token")
-            .expect("token file is a calling-process option");
+        let globals: &[(&str, &str)] = if admin {
+            table
+                .declare_local::<serde_json::Value>(OperationSpec {
+                    name: "request".into(),
+                    command: vec!["request".into()],
+                    summary: "Run a complete request from --request JSON".into(),
+                    reason: "Offline callers can supply the entire request envelope".into(),
+                    kind: command_surface::OperationKind::Local,
+                    http_route: None,
+                    latency: LatencyClass::Local,
+                    failures: vec![],
+                    access: command_surface::Access::Permanent,
+                    arguments: vec![],
+                    listed: true,
+                })
+                .expect("request is local to admin");
+            &[
+                ("database", "PostgreSQL connection URL"),
+                ("store", "content store directory"),
+                ("sources", "daemon source and derivation configuration file"),
+                (
+                    "identity_file",
+                    "file holding the identity for sealed material",
+                ),
+                ("host", "host name for staged input"),
+                ("zone", "logical day time zone"),
+                ("day_start", "logical day start"),
+            ]
+        } else {
+            &[
+                ("endpoint", "daemon socket or HTTP endpoint"),
+                ("token_file", "file holding the API token"),
+            ]
+        };
+        for &(name, help) in globals {
+            table
+                .declare_cli_global(name, help)
+                .expect("process options have distinct names");
+        }
         table.accept(RequestOption::Cursor);
         table.accept(RequestOption::BudgetTokens);
         table.accept(RequestOption::Format);
@@ -156,6 +241,16 @@ fn operations() -> &'static Operations {
             ("storage_refused", FailureKind::Refused),
             ("request_conflict", FailureKind::Conflict),
             ("stale", FailureKind::Conflict),
+            ("stale_checkpoint", FailureKind::Conflict),
+            ("writer_running", FailureKind::Conflict),
+            ("segment_ahead", FailureKind::Refused),
+            ("schema_upgrade_needed", FailureKind::Refused),
+            ("derivation_input_unavailable", FailureKind::Io),
+            ("nats", FailureKind::NotRunning),
+            // A partly applied operation carries the reason it stopped.
+            ("io", FailureKind::StoppedEarly),
+            ("refused", FailureKind::StoppedEarly),
+            ("conflict", FailureKind::StoppedEarly),
         ] {
             table
                 .register_failure_code(code, kind)
@@ -172,12 +267,12 @@ fn operations() -> &'static Operations {
             (
                 "write",
                 command_surface::Access::Write,
-                "Read evidence, save questions, archive and restore selected chains, and reverse lifecycle operations. Use all for a multirow lifecycle write or dry_run for a preview. Writes retain their receipt across retries. Follow returned ready requests.".to_owned(),
+                "Read evidence, save questions, stage files, manage watches and forecasts, curate the library and record duplicate decisions. For lifecycle writes, use all for multiple rows or dry_run for a preview. Follow returned requests to continue.".to_owned(),
             ),
             (
                 "act",
                 command_surface::Access::Permanent,
-                "Read evidence, save questions, archive and restore selected chains, reverse lifecycle operations, and write moment notes. Operator credentials are required for notes. Retries retain committed receipts.".to_owned(),
+                "All sinex_write operations plus moment notes. Notes require operator credentials.".to_owned(),
             ),
         ] {
             table
@@ -186,7 +281,7 @@ fn operations() -> &'static Operations {
                     access,
                     description,
                     open_world: false,
-                    idempotent: true,
+                    idempotent: access == command_surface::Access::Read,
                     destructive: true,
                 })
                 .expect("each tier is declared once");
@@ -463,15 +558,43 @@ fn operations() -> &'static Operations {
         table
             .declare::<sinex_protocol::reads::Discover, serde_json::Value>(discover, render_value)
             .expect("discovery matches its declaration");
+        domain::commands(&mut table, !admin);
+        // Keep the content identity for additions and for writes whose
+        // target might change when the same selection runs again.
+        for &(name, sets_state) in RECEIPTS {
+            table
+                .state_request_ids(name, sets_state, || uuid::Uuid::now_v7().to_string())
+                .expect("receipt for a declared operation");
+        }
         table
             .set_tool_default("read", "rows")
             .expect("rows belongs to the read tool");
+        // A merged MCP schema cannot say which fields each operation
+        // requires. Generate signatures after all rows and verbs are known.
+        for family in table.tools().to_vec() {
+            let mut text = ToolText {
+                opening: family.description,
+                ..ToolText::default()
+            };
+            if family.name == "write" {
+                text.closing = format!(
+                    "{}\n{}",
+                    domain::CURATE,
+                    serde_json::json!({
+                        "operation": "library_curate",
+                        "arguments": {"writes":[{"act":"tag","target":{"item":"item-id"},"tag":"sky"}]}
+                    })
+                );
+            }
+            table
+                .describe_tool(&family.name, &text)
+                .expect("declared tool");
+        }
         Operations {
             table: table.finish(),
             producer,
         }
-    });
-    &OPERATIONS
+    }
 }
 
 /// The declared verbs as help lists them: each verb's fields, and the closed
@@ -499,7 +622,7 @@ pub fn verbs_help() -> String {
 /// selections show the query language.
 fn read_description() -> String {
     let mut text = String::from(
-        "Read stored evidence, its provenance, recall packs, capture status and coverage, kind declarations, saved questions and read-only SQL. Follow returned ready requests.\nExamples:\n",
+        "Read evidence, provenance, recall packs, capture status, coverage, kind declarations, saved questions, analyses and library items. Run read-only SQL. Follow returned requests to continue.\nExamples:\n",
     );
     for (selection, _) in QUERY_EXAMPLES {
         text.push_str(&serde_json::json!({"arguments": {"selection": selection}}).to_string());
@@ -540,34 +663,10 @@ pub const PROTOCOL_HEADER: &str = "sinex-protocol";
 /// both builds.
 pub const BUILD_HEADER: &str = "sinex-build";
 
-/// The identity of the protocol between `sinexctl` and `sinexd`: the
-/// declared operations served over HTTP, the request envelope and the
-/// older command table's arguments
-/// ([`command_surface::OperationDeclarations::protocol_identity`]).
+/// The protocol identity covers the HTTP operation schemas and shared request envelope.
 pub fn protocol_identity() -> &'static str {
     static IDENTITY: LazyLock<String> = LazyLock::new(|| {
         let declarations = declarations();
-        let commands: Vec<_> = sinex_protocol::COMMANDS
-            .iter()
-            .map(|command| {
-                let arguments: Vec<_> = command
-                    .args
-                    .iter()
-                    .map(|argument| {
-                        serde_json::json!({
-                            "name": argument.name,
-                            "kind": format!("{:?}", argument.kind),
-                            "required": argument.required,
-                        })
-                    })
-                    .collect();
-                serde_json::json!({
-                    "name": command.name,
-                    "access": command.access,
-                    "arguments": arguments,
-                })
-            })
-            .collect();
         declarations.protocol_identity(
             "sinex-api",
             declarations
@@ -575,7 +674,7 @@ pub fn protocol_identity() -> &'static str {
                 .iter()
                 .filter(|description| description.spec.http_route.is_some()),
             schemars::schema_for!(command_surface::RunnableRequest).to_value(),
-            serde_json::json!({ "commands": commands }),
+            serde_json::Value::Null,
         )
     });
     &IDENTITY

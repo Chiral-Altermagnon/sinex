@@ -61,11 +61,12 @@ fn daemon(answers: Vec<(u16, String)>) -> (String, std::thread::JoinHandle<Vec<V
 
 fn failed(failure: &Failure) -> (u16, String) {
     let status = failure.kind.http_status().unwrap_or(503);
-    let body = json!({"outcome": "failed", "failure": failure}).to_string();
+    let body =
+        serde_json::to_string(&command_surface::Answer::<Value>::error(failure.clone())).unwrap();
     (status, body)
 }
 
-/// One failure of each kind the daemon reports, as `/v1` answers it.
+/// One failure of each kind the daemon reports.
 fn daemon_failures() -> Vec<Failure> {
     vec![
         Failure::new(
@@ -101,13 +102,35 @@ fn sinexctl(endpoint: &str, args: &[&str]) -> std::process::Output {
 }
 
 #[devkit::test]
+fn following_pages_never_submits_a_write() {
+    for command in [["backup", "hold"], ["watch", "remove"]] {
+        let output = sinexctl(
+            "http://127.0.0.1:0",
+            &["--json", "--all", command[0], command[1]],
+        );
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(answer["error"]["kind"], "bad_request");
+        assert!(
+            answer["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("--all")
+        );
+    }
+}
+
+#[devkit::test]
 fn each_failure_kind_reaches_cli_and_mcp() {
     let expected_exit = [2, 2, 4, 3, 7, 6, 5];
     for (failure, exit) in daemon_failures().into_iter().zip(expected_exit) {
         // A stopped operation carries what moved beside its failure.
         let body = if failure.kind == FailureKind::StoppedEarly {
-            json!({"outcome": "stopped_early", "failure": failure, "result": {"batches": 1}})
-                .to_string()
+            serde_json::to_string(&command_surface::Answer::error_after(
+                json!({"batches": 1}),
+                failure.clone(),
+            ))
+            .unwrap()
         } else {
             failed(&failure).1
         };
@@ -124,11 +147,17 @@ fn each_failure_kind_reaches_cli_and_mcp() {
         assert!(output.stderr.is_empty(), "{output:?}");
         let printed: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(printed["error"]["kind"], failure.kind.name(), "{printed}");
-        server.join().unwrap();
+        if failure.kind == FailureKind::StoppedEarly {
+            assert_eq!(printed["value"]["batches"], 1);
+        }
+        let requests = server.join().unwrap();
+        assert_eq!(requests[0]["operation"], "stage_show");
+        assert_eq!(requests[0]["arguments"]["operation"], "synthetic-operation");
 
         let stopped = failure.kind == FailureKind::StoppedEarly;
         let mcp_body = if stopped {
             let answer = command_surface::Answer::ok(sinex_protocol::rows::RowsReply {
+                repeat: false,
                 population: None,
                 references: Vec::new(),
                 steps: vec![sinex_protocol::rows::StepReport {
@@ -313,7 +342,7 @@ fn sinexctl_client_failures_use_shared_table() {
     // A stage report that does not decode is the same mismatch, not a refusal.
     let (endpoint, server) = daemon(vec![(
         200,
-        json!({"outcome": "ok", "result": {"not": "a stage report"}}).to_string(),
+        json!({"outcome": "ok", "value": {"not": "a stage report"}}).to_string(),
     )]);
     let output = sinexctl(
         &endpoint,
@@ -407,6 +436,25 @@ fn unreachable_names_service_and_endpoint() {
         assert!(hint.contains("systemctl start sinexd"), "{hint}");
         assert!(hint.contains("sinexd run"), "{hint}");
     }
+}
+
+#[devkit::test]
+fn uncertain_write_reports_the_retry_id_without_echoing_arguments() {
+    let dir = tempfile::tempdir().unwrap();
+    let endpoint = format!("unix:{}", dir.path().join("missing.sock").display());
+    let reply = mcp_call(
+        &endpoint,
+        "sinex_write",
+        json!({
+            "arguments":{"selection":"events","steps":[{"verb":"save","name":"private-question"}]},
+            "request_id":"recover-save", "format":"json"
+        }),
+    );
+    let error = &reply["result"]["structuredContent"]["error"];
+    assert_eq!(error["kind"], "not_running", "{reply}");
+    let hint = error["hint"].as_str().unwrap();
+    assert!(hint.contains("recover-save"), "{hint}");
+    assert!(!hint.contains("private-question"));
 }
 
 #[devkit::test]
@@ -560,7 +608,7 @@ fn mcp_failed_step_keeps_prior_output_and_reports_failure() {
 }
 
 #[devkit::test]
-fn mcp_save_without_request_id_keeps_retry_identity_and_uses_write_tool() {
+fn mcp_save_sets_state_and_uses_write_tool() {
     let arguments = json!({"arguments":{"selection":"events where source = $source", "steps":[{"verb":"save","name":"fixture","parameter":["source:text"]}]}, "format":"json", "deadline":null});
     let denied = mcp_call("http://127.0.0.1:1", "sinex_read", arguments.clone());
     assert_eq!(denied["result"]["isError"], true, "{denied}");
@@ -579,7 +627,8 @@ fn mcp_save_without_request_id_keeps_retry_identity_and_uses_write_tool() {
     );
     let requests = server.join().unwrap();
     assert_eq!(requests.len(), 2);
-    assert_eq!(requests[0], requests[1]);
+    assert_ne!(requests[0]["request_id"], requests[1]["request_id"]);
+    assert_eq!(requests[0]["arguments"], requests[1]["arguments"]);
     assert!(
         requests[0]["request_id"]
             .as_str()
@@ -641,7 +690,7 @@ fn mcp_sql_uses_the_read_operation_and_follows_the_exact_ready_page() {
 }
 
 #[devkit::test]
-fn mcp_operation_undo_uses_write_access_and_one_retry_identity() {
+fn mcp_operation_undo_uses_write_access_and_targets_one_operation() {
     let arguments = json!({"arguments":{"selection":"op:00000000-0000-7000-8000-000000000001","steps":[{"verb":"undo"}]},"format":"json","deadline":null});
     let denied = mcp_call("http://127.0.0.1:1", "sinex_read", arguments.clone());
     assert_eq!(
@@ -659,7 +708,8 @@ fn mcp_operation_undo_uses_write_access_and_one_retry_identity() {
     );
     let requests = server.join().unwrap();
     assert_eq!(requests.len(), 2);
-    assert_eq!(requests[0], requests[1]);
+    assert_ne!(requests[0]["request_id"], requests[1]["request_id"]);
+    assert_eq!(requests[0]["arguments"], requests[1]["arguments"]);
     assert_eq!(requests[0]["arguments"], arguments["arguments"]);
     assert!(
         requests[0]["request_id"]

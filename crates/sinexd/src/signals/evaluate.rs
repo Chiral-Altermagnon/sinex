@@ -15,12 +15,11 @@ pub(super) async fn evaluate(
     state: &mut Checkpoint,
     at: Timestamp,
     seq: i64,
-    read: sinex_store::ReadMark,
+    read: ReadMark,
     subset: Option<&BTreeSet<String>>,
 ) -> Result<BTreeMap<String, i64>> {
     let (api, calendar) = (host.api, host.calendar);
     let now = millis(at)?;
-    let mut deadlines = BTreeMap::new();
     sinex_store::query::set_grants(conn, "guarded").await?;
     let records = sinex_store::signals::rule_rows(conn, RuleWritten::EVENT_TYPE, seq).await?;
     let mut active = BTreeMap::new();
@@ -35,36 +34,22 @@ pub(super) async fn evaluate(
             active.insert(written.name.clone(), (id, written));
         }
     }
-    let mut wanted: BTreeSet<_> = active
-        .values()
-        .map(|(_, written)| written.active.version.id.clone())
-        .collect();
+    let mut selection = Selection::new(subset, &active);
     if subset.is_none() {
+        selection.sampled_storage(&api.sampler);
         let volumes =
             sinex_store::telemetry::filesystems(conn, &api.host, crate::telemetry::EVERY * 3, seq)
                 .await?;
         for (event, sample) in volumes {
-            observe_storage(
-                state,
-                calendar,
-                (event, &sample),
-                now,
-                read,
-                &mut wanted,
-                &active,
-            )?;
+            observe_storage(state, calendar, (event, &sample), now, read, &selection)?;
         }
     }
-    let removed: Vec<_> = state
-        .rules
-        .iter()
-        .filter(|(id, _)| subset.is_none_or(|ids| ids.contains(*id)) && !wanted.contains(*id))
-        .map(|(id, rule)| (id.clone(), rule.active.version.clone()))
-        .collect();
-    for (id, version) in removed {
-        state.evaluator.withdraw(&version);
-        state.rules.remove(&id);
+    if subset.is_none_or(|ids| ids.iter().any(|id| id.starts_with("source/"))) {
+        for source in sinex_store::query::source_watches(conn, at).await? {
+            observe_source(state, calendar, &source, now, read, &mut selection)?;
+        }
     }
+    let mut deadlines = selection.finish(state);
     for (_, (event, written)) in active {
         let rule = written.active;
         let key = rule.version.id.clone();
@@ -139,7 +124,9 @@ pub(super) async fn evaluate(
             }
             parents.sort_unstable();
             parents.dedup();
-            read.holds(conn, &parents).await?.then_some(answer)
+            sinex_store::admission::readings_live(conn, &parents)
+                .await?
+                .then_some(answer)
         } else {
             None
         };
@@ -285,6 +272,240 @@ pub(super) fn rule_reference(name: &str) -> String {
     )
 }
 
+fn storage_name(filesystem: &str, limit: u64) -> String {
+    format!("filesystem-{filesystem}-{}d", limit / 86400)
+}
+
+/// A shipped notice cites the reading that caused it instead of an authored
+/// rule event. Keep the same version while the reading changes.
+struct Notice {
+    name: String,
+    query: String,
+    fires: ::signals::Fires,
+    interrupt: bool,
+    class: Class,
+    event: sinex_model::EventId,
+}
+
+impl Notice {
+    fn install(
+        self,
+        state: &mut Checkpoint,
+        calendar: &::signals::DayCalendar,
+        now: i64,
+        id: String,
+    ) -> Result<::signals::RuleVersion> {
+        use ::signals::{ActiveRule, Author, Deliver, Rule, RuleVersion};
+        if let Some(existing) = state.rules.get_mut(&id) {
+            existing.event = self.event;
+            return Ok(existing.active.version.clone());
+        }
+        let version = RuleVersion {
+            product: PRODUCT.into(),
+            id: id.clone(),
+            revision: 1,
+        };
+        let active = ActiveRule {
+            version: version.clone(),
+            rule: Rule {
+                name: self.name,
+                query: self.query,
+                fires: self.fires,
+                duration: Default::default(),
+                min_change: 1,
+                deliver: Deliver::Notice,
+                target: None,
+                command: None,
+                interrupt: self.interrupt,
+                quiet_hours: None,
+                rate_limit: None,
+                scope: None,
+                to: Vec::new(),
+                enabled: true,
+            },
+            author: Author::Shipped,
+            via: if id.starts_with("source/") {
+                "sources"
+            } else {
+                "telemetry"
+            }
+            .into(),
+            live: true,
+            shipped: Default::default(),
+        };
+        state
+            .evaluator
+            .replace_rule(active.clone(), now, calendar)?;
+        state.rules.insert(
+            id,
+            sinex_store::signals::Rule {
+                active,
+                event: self.event,
+                class: self.class,
+            },
+        );
+        Ok(version)
+    }
+}
+
+type Authored = BTreeMap<String, (sinex_model::EventId, RuleWritten)>;
+
+pub(super) struct Selection<'a> {
+    subset: Option<&'a BTreeSet<String>>,
+    authored: &'a Authored,
+    storage: Option<BTreeSet<String>>,
+    wanted: BTreeSet<String>,
+    deadlines: BTreeMap<String, i64>,
+}
+
+impl<'a> Selection<'a> {
+    pub(super) fn new(subset: Option<&'a BTreeSet<String>>, authored: &'a Authored) -> Self {
+        Self {
+            subset,
+            authored,
+            storage: None,
+            wanted: authored
+                .values()
+                .map(|(_, w)| w.active.version.id.clone())
+                .collect(),
+            deadlines: BTreeMap::new(),
+        }
+    }
+
+    /// Expiry or a failed stat cannot prove a disk has gone. Only a
+    /// complete observation of the configured paths retires its warnings.
+    pub(super) fn sampled_storage(&mut self, sampler: &crate::telemetry::SamplerStatus) {
+        let sampled = sampler.get();
+        if sampled.storage.is_empty() && sampled.last_sampled_at.is_none() {
+            return;
+        }
+        let mut names = BTreeSet::new();
+        for volume in sampled.storage {
+            let Some(reading) = volume.reading() else {
+                return;
+            };
+            for (limit, _) in crate::telemetry::storage::WARNINGS {
+                names.insert(storage_name(&reading.name, limit));
+            }
+        }
+        self.storage = Some(names);
+    }
+
+    fn watches_storage(&self, name: &str) -> bool {
+        !self.authored.contains_key(name)
+            && self
+                .storage
+                .as_ref()
+                .is_none_or(|names| names.contains(name))
+    }
+
+    pub(super) fn finish(self, state: &mut Checkpoint) -> BTreeMap<String, i64> {
+        state.rules.retain(|id, rule| {
+            if self.subset.is_some_and(|ids| !ids.contains(id))
+                || self.wanted.contains(id)
+                || id
+                    .strip_prefix("storage/")
+                    .is_some_and(|name| self.watches_storage(name))
+            {
+                return true;
+            }
+            state.evaluator.withdraw(&rule.active.version);
+            false
+        });
+        self.deadlines
+    }
+}
+
+/// Each source is independent. A failed read or silence has one identity
+/// until recovery. Re-evaluating the same deadline cannot repeat a notice.
+pub(super) fn observe_source(
+    state: &mut Checkpoint,
+    calendar: &::signals::DayCalendar,
+    source: &sinex_store::query::SourceWatch,
+    now: i64,
+    read: ReadMark,
+    selection: &mut Selection<'_>,
+) -> Result<()> {
+    use ::signals::{Evaluation, Fires, Occurrence, Origin, Row};
+    let event = sinex_model::EventId(source.event);
+    for (kind, title, interrupt, since, next) in [
+        (
+            "capture-stalled",
+            "Capture stalled",
+            true,
+            source.stalled,
+            source.next_change,
+        ),
+        (
+            "source-expiring",
+            "Source nearing expiry",
+            false,
+            source.expiring,
+            source.expiring,
+        ),
+        (
+            "expiring-now",
+            "Source expiring now",
+            true,
+            source.urgent,
+            source.urgent,
+        ),
+    ] {
+        if since.is_none() && kind != "capture-stalled" {
+            continue;
+        }
+        let name = format!("{kind}-{}", source.name);
+        let id = format!("source/{name}");
+        if selection.authored.contains_key(&name)
+            || selection.subset.is_some_and(|ids| !ids.contains(&id))
+        {
+            continue;
+        }
+        selection.wanted.insert(id.clone());
+        if let Some(due) = next.map(Timestamp).map(deadline_millis).transpose()?
+            && due > now
+        {
+            selection.deadlines.insert(id.clone(), due);
+        }
+        let version = Notice {
+            name,
+            query: format!("{title} for {}", source.name),
+            // Crossing from healthy to unhealthy owns the occurrence. Its
+            // evidence can change without starting another outage.
+            fires: Fires::OnThreshold {
+                value: 0.0,
+                compare: ::signals::Compare::Greater,
+            },
+            interrupt,
+            event,
+            class: Class::Guarded,
+        }
+        .install(state, calendar, now, id)?;
+        let mut rows = Vec::new();
+        if let Some(since) = since.map(Timestamp)
+            && (kind == "capture-stalled" || deadline_millis(since)? <= now)
+        {
+            rows.push(Row {
+                occurrence: Occurrence { id: source.name.clone(), period: "current".into() },
+                reference: format!("sinex:ev/{event}"),
+                observed: now, start: None, end: None, origin: Origin::Source,
+                evidence: serde_json::to_value(Evidence {
+                    result: serde_json::json!({"source":source.name, "since":since, "reason":source.reason}),
+                    inputs: Some(Inputs { parents: vec![event], read }),
+                })?,
+            });
+        }
+        state.evaluator.observe(Evaluation {
+            rule: version,
+            at: now,
+            complete: true,
+            value: Some(if rows.is_empty() { 0.0 } else { 1.0 }),
+            rows,
+        })?;
+    }
+    Ok(())
+}
+
 /// Shipped forecasts are measurements. Their source event is also the
 /// authority for the delivery, with no synthetic authored record.
 pub(super) fn observe_storage(
@@ -292,27 +513,17 @@ pub(super) fn observe_storage(
     calendar: &::signals::DayCalendar,
     (event, sample): (sinex_model::EventId, &sinex_store::telemetry::Sample),
     now: i64,
-    read: sinex_store::ReadMark,
-    wanted: &mut BTreeSet<String>,
-    authored: &BTreeMap<String, (sinex_model::EventId, RuleWritten)>,
+    read: ReadMark,
+    selection: &Selection<'_>,
 ) -> Result<()> {
-    use ::signals::{
-        ActiveRule, Author, Compare, Deliver, Evaluation, Fires, Occurrence, Origin, Row, Rule,
-        RuleVersion,
-    };
+    use ::signals::{Compare, Evaluation, Fires, Occurrence, Origin, Row};
     for (limit, interrupt) in crate::telemetry::storage::WARNINGS {
-        let name = format!("filesystem-{}-{}d", sample.name, limit / 86400);
-        if authored.contains_key(&name) {
+        let name = storage_name(&sample.name, limit);
+        if !selection.watches_storage(&name) {
             continue;
         }
         let key = format!("storage/{}", name);
-        wanted.insert(key.clone());
-        let version = RuleVersion {
-            product: PRODUCT.into(),
-            id: key.clone(),
-            revision: 1,
-        };
-        let rule = Rule {
+        let version = Notice {
             name,
             query: format!(
                 "Filesystem {} has less than {} days of space left",
@@ -323,41 +534,11 @@ pub(super) fn observe_storage(
                 value: limit as f64,
                 compare: Compare::Less,
             },
-            duration: Default::default(),
-            min_change: 1,
-            deliver: Deliver::Notice,
-            target: None,
-            command: None,
             interrupt,
-            quiet_hours: None,
-            rate_limit: None,
-            scope: None,
-            to: Vec::new(),
-            enabled: true,
-        };
-        if let Some(existing) = state.rules.get_mut(&key) {
-            existing.event = event;
-        } else {
-            let active = ActiveRule {
-                version: version.clone(),
-                rule,
-                author: Author::Shipped,
-                via: "telemetry".into(),
-                live: true,
-                shipped: Default::default(),
-            };
-            state
-                .evaluator
-                .replace_rule(active.clone(), now, calendar)?;
-            state.rules.insert(
-                key,
-                sinex_store::signals::Rule {
-                    active,
-                    event,
-                    class: Class::Open,
-                },
-            );
+            event,
+            class: Class::Open,
         }
+        .install(state, calendar, now, key)?;
         // A flat series clears a warning. A gap or missing sample cannot.
         let value = sample.measures.get("seconds_left").copied().or_else(|| {
             (sample.measures.get("consumed_bytes") == Some(&0.0)).then_some(limit as f64)

@@ -136,8 +136,8 @@ fn parents(event: &sinex_model::Event) -> Vec<EventId> {
     }
 }
 
-fn mark() -> sinex_store::ReadMark {
-    sinex_store::ReadMark::default()
+fn mark() -> ReadMark {
+    ReadMark::default()
 }
 
 fn output(deliveries: Vec<::signals::Delivery>) -> ::signals::AdvanceOutput {
@@ -147,17 +147,189 @@ fn output(deliveries: Vec<::signals::Delivery>) -> ::signals::AdvanceOutput {
     }
 }
 
+async fn pulse_event(
+    conn: &mut sqlx::PgConnection,
+    writer: &crate::writer::WriterHandle,
+    source: &str,
+    pulse: i64,
+) -> EventId {
+    use crate::writer::Priority;
+    use sinex_model::event_types::telemetry::SinexTelemetry;
+    use sinex_model::{
+        Batch, BatchKind, Event, MaterialId, Origin, ReadingOrder, RecordLocation, RecordOutcome,
+        RunId,
+    };
+
+    let mut event = Event::build(
+        &SinexTelemetry {
+            component: "source".into(),
+            name: source.into(),
+            sampled_at: timestamp(pulse).unwrap(),
+            measures: Default::default(),
+        },
+        source,
+        Origin::Record {
+            location: RecordLocation {
+                material: MaterialId::new(),
+                record_offset: 0,
+            },
+            output_index: 0,
+        },
+        ReadingOrder(0),
+        [0; 32],
+        Class::Open,
+    )
+    .unwrap();
+    event.id = EventId(uuid::Uuid::new_v7(uuid::Timestamp::from_unix(
+        uuid::NoContext,
+        u64::try_from(pulse / 1000).unwrap(),
+        0,
+    )));
+    let id = event.id;
+    crate::fixture_materials::register(conn, [&event])
+        .await
+        .unwrap();
+    writer
+        .submit(
+            Priority::Live,
+            Batch {
+                run: RunId::new(),
+                kind: BatchKind::Api {
+                    actor: "test".into(),
+                },
+                records: vec![RecordOutcome::Events {
+                    location: None,
+                    events: vec![event],
+                }],
+                archive: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    id
+}
+
+#[devkit::test]
+async fn checkpoint_makes_progress_under_continuous_unrelated_writes(db: devkit::pg::TestDatabase) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut context = crate::reader_context::ReaderContext::open_with_keys(
+        &db.url(None),
+        dir.path(),
+        crate::dirty_keys::Registered::new(
+            &[],
+            sinex_model::time_settings::TimeSettings::new("UTC", 4, 0).unwrap(),
+        ),
+        false,
+    )
+    .await
+    .unwrap();
+    let writer = &context.writer;
+    let conn = &mut context.read_conn;
+    let mut revision = None;
+    for pulse in 1..=8 {
+        let observed_seq = sinex_store::query::current_seq(conn).await.unwrap();
+        let checkpoint = || {
+            Box::new(Commit {
+                host: "synthetic".into(),
+                class: Class::Guarded,
+                deliveries: None,
+                expected_revision: revision,
+                checkpoint: Checkpoint {
+                    observed_seq,
+                    ..state()
+                },
+            })
+        };
+        // Make the competing commit win every time, including the first
+        // checkpoint and every retry. A global head check could never pass.
+        pulse_event(conn, writer, "test.load", pulse * 1_000).await;
+        let (saved, _) = tokio::join!(
+            writer.submit_signals(None, checkpoint(), None),
+            pulse_event(conn, writer, "test.load", pulse * 1_000 + 500),
+        );
+        saved.unwrap();
+        assert!(matches!(
+            writer.submit_signals(None, checkpoint(), None).await,
+            Err(WriteError::Stale(_))
+        ));
+        let saved = sinex_store::signals::load(conn, "synthetic")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.revision, pulse as u64);
+        assert_eq!(saved.checkpoint.observed_seq, observed_seq);
+        assert!(sinex_store::query::current_seq(conn).await.unwrap() > observed_seq);
+        revision = Some(saved.revision);
+    }
+    // A real delivery may pass unrelated writes, but new contact from
+    // the source invalidates the pending stall even if its parent is live.
+    let run = sinex_store::runs::start(
+        conn,
+        &sinex_store::runs::Manifest {
+            name: DELIVERIES,
+            kind: "derivation",
+            version: "1",
+            build: "synthetic",
+            emits: &[DeliveryRecorded::EVENT_TYPE],
+        },
+        "synthetic",
+    )
+    .await
+    .unwrap();
+    for (pulse, competing_source) in [(10_000, "test.input"), (30_000, "test.load")] {
+        let mut state = state();
+        let mut watch = source_watch();
+        watch.event = pulse_event(conn, writer, &watch.name, pulse).await.0;
+        tick_source(&mut state, &watch, pulse, &BTreeMap::new());
+        let at = pulse + 10_000;
+        watch.stalled = Some(timestamp(at).unwrap().0);
+        let (notices, _) = tick_source(&mut state, &watch, at, &BTreeMap::new());
+        assert_eq!(notices.len(), 1);
+        let inputs = watch_inputs(&notices);
+        let (events, _) = record_output(
+            &config(false),
+            &mut state,
+            output(notices),
+            mark(),
+            timestamp(at).unwrap(),
+        )
+        .unwrap();
+        state.observed_seq = sinex_store::query::current_seq(conn).await.unwrap();
+        pulse_event(conn, writer, competing_source, at + 1_000).await;
+        let commit = Box::new(Commit {
+            host: "synthetic".into(),
+            class: Class::Guarded,
+            expected_revision: revision,
+            checkpoint: state,
+            deliveries: Some(Deliveries {
+                run,
+                inputs,
+                events,
+            }),
+        });
+        let result = writer.submit_signals(None, commit, None).await;
+        if competing_source == watch.name {
+            assert!(matches!(result, Err(WriteError::Stale(_))));
+        } else {
+            result.unwrap();
+        }
+        let count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM core.events WHERE event_type='signal.delivery'",
+        )
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+        assert_eq!(count, i64::from(competing_source != watch.name));
+    }
+    context.close().await.unwrap();
+}
+
 #[devkit::test]
 async fn source_health_watch_fires_again_after_recovery_without_a_commit_at_either_deadline(
     db: devkit::pg::TestDatabase,
 ) {
-    use crate::writer::Priority;
+    use sinex_model::Expectation;
     use sinex_model::event_types::telemetry::SinexTelemetry;
-    use sinex_model::{
-        Batch, BatchKind, Event, Expectation, MaterialId, Origin, ReadingOrder, RecordLocation,
-        RecordOutcome, RunId,
-    };
-
     const SOURCE: &str = "test.silence";
     const FIRST: i64 = 1_800_000_000_000;
     const SILENT_AFTER: i64 = 10_000;
@@ -234,52 +406,36 @@ async fn source_health_watch_fires_again_after_recovery_without_a_commit_at_eith
     // Creating an ordinary watch while temporarily unlocked must not
     // give the background evaluator access to sealed data or depend on it.
     use age::secrecy::ExposeSecret;
-    use sinex_protocol::{Access, Reply, Request};
-    let unlock = Request::Unlock {
-        identity: sinex_sealing::Identity::generate()
-            .to_string()
-            .expose_secret()
-            .to_owned(),
-        minutes: Some(5),
-    };
-    // These calls set the test up; the wall-clock read budget of a request
-    // is not what it checks, and a loaded machine can exhaust the default.
-    let unbounded = |request| sinex_protocol::Call {
-        request,
-        deadline: command_surface::Deadline::None,
-    };
-    assert!(matches!(
-        api.call(unbounded(unlock), Access::Operator).await,
-        Reply::Ok { .. }
-    ));
-    let reply = api
-        .call(
-            unbounded(Request::Watch {
-                action: "add".into(),
-                name: None,
-                rule: Some(
-                    json!({
-                        "name": "silence",
-                        "query": "sources where source = test.silence AND state = stalled | count",
-                        "fires": {"on_threshold": {"value": 0, "compare": ">"}},
-                    })
-                    .to_string(),
-                ),
-                page_size: None,
-                cursor: None,
-            }),
-            sinex_protocol::Access::Operator,
-        )
-        .await;
-    assert!(
-        matches!(reply, sinex_protocol::Reply::Ok { .. }),
-        "{reply:?}"
-    );
-
-    assert!(matches!(
-        api.call(unbounded(Request::Lock), Access::Operator).await,
-        Reply::Ok { .. }
-    ));
+    {
+        let table = crate::api::operation_table(api.clone());
+        let identity = sinex_sealing::Identity::generate().to_string();
+        let watch = json!({
+            "name": "capture-stalled-test.silence",
+            "query": "sources where source = test.silence AND state = stalled | count",
+            "fires": {"on_threshold": {"value": 0, "compare": ">"}},
+        });
+        for (operation, arguments) in [
+            (
+                "unlock",
+                json!({"identity": identity.expose_secret(), "minutes": 5}),
+            ),
+            ("watch", json!({"action": "add", "rule": watch.to_string()})),
+            ("lock", json!({})),
+        ] {
+            let mut request = command_surface::RunnableRequest::new(
+                operation,
+                arguments,
+                sinex_model::OperationId::new().to_string(),
+            );
+            request.deadline = command_surface::Deadline::None;
+            let answer = crate::admin::local_call(&api, &table, request).await;
+            assert!(
+                answer.value().is_some(),
+                "{operation}: {:?}",
+                answer.failure()
+            );
+        }
+    }
     let calendar = calendar();
     let host = Host {
         api: &api,
@@ -290,53 +446,7 @@ async fn source_health_watch_fires_again_after_recovery_without_a_commit_at_eith
     };
     let mut deadlines = BTreeMap::new();
     for (index, pulse) in [FIRST, FIRST + 20_000].into_iter().enumerate() {
-        let mut event = Event::build(
-            &SinexTelemetry {
-                component: "source".into(),
-                name: SOURCE.into(),
-                sampled_at: timestamp(pulse).unwrap(),
-                measures: Default::default(),
-            },
-            SOURCE,
-            Origin::Record {
-                location: RecordLocation {
-                    material: MaterialId::new(),
-                    record_offset: 0,
-                },
-                output_index: 0,
-            },
-            ReadingOrder(0),
-            [0; 32],
-            Class::Open,
-        )
-        .unwrap();
-        event.id = EventId(uuid::Uuid::new_v7(uuid::Timestamp::from_unix(
-            uuid::NoContext,
-            u64::try_from(pulse / 1000).unwrap(),
-            0,
-        )));
-        crate::fixture_materials::register(conn, [&event])
-            .await
-            .unwrap();
-        context
-            .writer
-            .submit(
-                Priority::Live,
-                Batch {
-                    run: RunId::new(),
-                    kind: BatchKind::Api {
-                        actor: "test".into(),
-                    },
-                    records: vec![RecordOutcome::Events {
-                        location: None,
-                        events: vec![event],
-                    }],
-                    archive: vec![],
-                },
-            )
-            .await
-            .unwrap();
-
+        pulse_event(conn, &context.writer, SOURCE, pulse).await;
         let cut = sinex_store::query::current_seq(conn).await.unwrap();
         assert!(matches!(
             step(&host, index > 0, false, &mut deadlines, || timestamp(pulse)
@@ -393,7 +503,7 @@ fn a_delivery_cites_its_rule_and_the_readings_its_row_was_computed_from() {
     state.rules.insert("grouped".into(), own);
     let selected = vec![EventId::new(), EventId::new()];
     // Overlapping rows can have different read marks. Use the oldest one.
-    let read = sinex_store::ReadMark {
+    let read = ReadMark {
         changes: 3,
         tombstoned: 0,
     };
@@ -420,7 +530,7 @@ fn a_delivery_cites_its_rule_and_the_readings_its_row_was_computed_from() {
         result: json!({"count": 1}),
         inputs: Some(Inputs {
             parents: vec![selected[1]],
-            read: sinex_store::ReadMark {
+            read: ReadMark {
                 changes: 4,
                 tombstoned: 0
             }
@@ -431,7 +541,7 @@ fn a_delivery_cites_its_rule_and_the_readings_its_row_was_computed_from() {
         &config(true),
         &mut state,
         output(vec![handed.clone()]),
-        sinex_store::ReadMark {
+        ReadMark {
             changes: 5,
             tombstoned: 0,
         },
@@ -747,7 +857,7 @@ fn dispatch_cancels_rows_with_unknown_inputs_and_keeps_known_and_empty_bases() {
     state.rules.insert("held".into(), own);
     let exact = EventId::new();
     let report = EventId::new();
-    let read = sinex_store::ReadMark {
+    let read = ReadMark {
         changes: 2,
         tombstoned: 0,
     };
@@ -840,7 +950,7 @@ async fn an_upgraded_first_format_checkpoint_loads_and_dispatches_certain_bases_
     state.rules.insert("held".into(), own);
     let exact = EventId::new();
     let report = EventId::new();
-    let read = sinex_store::ReadMark {
+    let read = ReadMark {
         changes: 2,
         tombstoned: 0,
     };
@@ -1124,7 +1234,6 @@ async fn slow_outlet_does_not_hold_the_writer_and_unknown_attempt_is_not_resent_
         },
     );
     {
-        let _serial: crate::writer::WatchTurn = context.writer.lock_watches().await;
         let mut conn = api.reads.acquire().await.unwrap();
         persist(
             &api,
@@ -1135,11 +1244,9 @@ async fn slow_outlet_does_not_hold_the_writer_and_unknown_attempt_is_not_resent_
                 class: Class::Guarded,
                 deliveries: None,
                 expected_revision: None,
-                observed_seq: None,
                 checkpoint,
             },
             Timestamp::now(),
-            &_serial,
         )
         .await
         .unwrap();
@@ -1167,7 +1274,6 @@ async fn slow_outlet_does_not_hold_the_writer_and_unknown_attempt_is_not_resent_
         // A second writer can commit a checkpoint even though the HTTP
         // request has no response and its dispatch future is still alive.
         tokio::time::timeout(std::time::Duration::from_secs(3), async {
-            let serial = context.writer.lock_watches().await;
             persist(
                 &api,
                 &mut observer,
@@ -1177,11 +1283,9 @@ async fn slow_outlet_does_not_hold_the_writer_and_unknown_attempt_is_not_resent_
                     class: Class::Guarded,
                     deliveries: None,
                     expected_revision: Some(saved.revision),
-                    observed_seq: None,
                     checkpoint: saved.checkpoint,
                 },
                 Timestamp::now(),
-                &serial,
             )
             .await
             .unwrap();
@@ -1374,7 +1478,38 @@ fn storage_crossings_reach_the_host_once_and_rearm_on_recovery() {
     let mut state = state();
     let mut delivered = Vec::new();
     for (i, days) in [15, 14, 13, 12, 3, 2, 1, 16, 13].into_iter().enumerate() {
-        let at = (i as i64 + 1) * 60_000;
+        // After the interruption the last sample ages out. A fresh reading
+        // still below the threshold must not cause another interruption.
+        if i == 6 {
+            let open: Vec<_> = state.open.keys().cloned().collect();
+            assert!(!open.is_empty());
+            let sampler = crate::telemetry::SamplerStatus::default();
+            sampler.update(|s| {
+                s.observe_storage(
+                    timestamp(600_000).unwrap(),
+                    [("store".into(), Err("stat failed".into()))],
+                )
+            });
+            let authored = BTreeMap::new();
+            let mut selection = evaluate::Selection::new(None, &authored);
+            selection.sampled_storage(&sampler);
+            selection.finish(&mut state);
+            let gap = state
+                .evaluator
+                .advance(600_000, &calendar(), &mut state.host)
+                .unwrap();
+            assert!(gap.deliveries.is_empty());
+            record_output(
+                &config(true),
+                &mut state,
+                gap,
+                mark(),
+                timestamp(600_000).unwrap(),
+            )
+            .unwrap();
+            assert!(open.iter().all(|id| state.open.contains_key(id)));
+        }
+        let at = (i as i64 + 1) * 60_000 + if i >= 6 { 300_000 } else { 0 };
         let event = EventId::new();
         let sample = sinex_store::telemetry::Sample {
             component: "filesystem".into(),
@@ -1388,8 +1523,7 @@ fn storage_crossings_reach_the_host_once_and_rearm_on_recovery() {
             (event, &sample),
             at,
             mark(),
-            &mut BTreeSet::new(),
-            &BTreeMap::new(),
+            &evaluate::Selection::new(None, &BTreeMap::new()),
         )
         .unwrap();
         let output = state
@@ -1417,4 +1551,209 @@ fn storage_crossings_reach_the_host_once_and_rearm_on_recovery() {
         }
     }
     assert_eq!(delivered, [(2, false), (5, true), (8, false)]);
+
+    // Every sampled path is accounted for, now on another filesystem.
+    let sampler = crate::telemetry::SamplerStatus::default();
+    sampler.update(|s| {
+        s.observe_storage(
+            timestamp(900_000).unwrap(),
+            [("store".into(), Ok((8, 1024)))],
+        )
+    });
+    let authored = BTreeMap::new();
+    let mut selection = evaluate::Selection::new(None, &authored);
+    selection.sampled_storage(&sampler);
+    selection.finish(&mut state);
+    assert!(state.rules.is_empty());
+    let output = state
+        .evaluator
+        .advance(900_000, &calendar(), &mut state.host)
+        .unwrap();
+    assert!(output.deliveries.is_empty());
+    record_output(
+        &config(true),
+        &mut state,
+        output,
+        mark(),
+        timestamp(900_000).unwrap(),
+    )
+    .unwrap();
+    assert!(state.open.is_empty());
+}
+
+fn source_watch() -> sinex_store::query::SourceWatch {
+    sinex_store::query::SourceWatch {
+        name: "test.input".into(),
+        event: EventId::new().0,
+        stalled: None,
+        reason: None,
+        next_change: None,
+        expiring: None,
+        urgent: None,
+    }
+}
+
+fn tick_source(
+    state: &mut Checkpoint,
+    watch: &sinex_store::query::SourceWatch,
+    at: i64,
+    authored: &BTreeMap<String, (EventId, sinex_model::event_types::signal::RuleWritten)>,
+) -> (Vec<::signals::Delivery>, BTreeMap<String, i64>) {
+    let mut selection = evaluate::Selection::new(None, authored);
+    evaluate::observe_source(state, &calendar(), watch, at, mark(), &mut selection).unwrap();
+    let deadlines = selection.finish(state);
+    let output = state
+        .evaluator
+        .advance(at, &calendar(), &mut state.host)
+        .unwrap();
+    (output.deliveries, deadlines)
+}
+
+#[devkit::test]
+async fn shipped_source_checkpoint_size_tracks_sources_not_observations(
+    db: devkit::pg::TestDatabase,
+) {
+    let mut conn = sqlx::PgConnection::connect(&db.url(None)).await.unwrap();
+    let mut checkpoint = state();
+    let authored = BTreeMap::new();
+    let watches: Vec<_> = (0..100)
+        .map(|i| sinex_store::query::SourceWatch {
+            name: format!("synthetic.{i:03}"),
+            ..source_watch()
+        })
+        .collect();
+    let mut revision = None;
+    let mut sizes = Vec::new();
+    for at in 100..=102 {
+        if at > 100 {
+            let mut selection = evaluate::Selection::new(None, &authored);
+            for watch in &watches {
+                evaluate::observe_source(
+                    &mut checkpoint,
+                    &calendar(),
+                    watch,
+                    at,
+                    mark(),
+                    &mut selection,
+                )
+                .unwrap();
+            }
+            selection.finish(&mut checkpoint);
+        }
+        let output = checkpoint
+            .evaluator
+            .advance(at, &calendar(), &mut checkpoint.host)
+            .unwrap();
+        assert!(output.deliveries.is_empty());
+        revision = Some(
+            sinex_store::signals::save(&mut conn, "synthetic", revision, &checkpoint)
+                .await
+                .unwrap(),
+        );
+        let size: (i32,i32) = sqlx::query_as(
+            "SELECT octet_length(state::text),pg_column_size(state) FROM core.signal_checkpoints WHERE host='synthetic'"
+        ).fetch_one(&mut conn).await.unwrap();
+        sizes.push(size);
+        checkpoint = sinex_store::signals::load(&mut conn, "synthetic")
+            .await
+            .unwrap()
+            .unwrap()
+            .checkpoint;
+    }
+    eprintln!(
+        "synthetic watch checkpoint bytes (JSON, PostgreSQL), zero sources, 100 sources, 100 repeated: {sizes:?}"
+    );
+    assert_eq!(checkpoint.rules.len(), watches.len());
+    assert!(sizes[0].0 < sizes[1].0);
+    assert_eq!(sizes[1].0, sizes[2].0);
+}
+
+#[devkit::test]
+fn stall_notifies_once_and_again_after_recovery() {
+    let mut state = state();
+    let mut watch = source_watch();
+    let mut delivered = Vec::new();
+    for (at, start, reason) in [
+        (1, None, None),
+        (2, Some(2), Some("first input busy")),
+        (3, Some(3), Some("first input unreadable")),
+        (4, Some(4), Some("second input missing")),
+        (5, Some(3), Some("first input unreadable")),
+        (50, Some(42), Some("new failure while offline")),
+        (51, None, None),
+        (52, Some(52), Some("second input missing")),
+    ] {
+        watch.stalled = start.map(|t| timestamp(t).unwrap().0);
+        watch.reason = reason.map(str::to_owned);
+        watch.event = EventId::new().0;
+        let (output, _) = tick_source(&mut state, &watch, at, &BTreeMap::new());
+        assert_eq!(
+            state.rules["source/capture-stalled-test.input"].event.0,
+            watch.event
+        );
+        if at == 5 {
+            // No healthy observation between saving the checkpoint
+            // and resuming it, even if a recovery happened in between.
+            state = serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        }
+        for delivery in output {
+            assert_eq!(delivery.fired.rule_name, "capture-stalled-test.input");
+            assert_eq!(
+                delivery.fired.basis[0].reference,
+                format!("sinex:ev/{}", watch.event)
+            );
+            delivered.push((at, delivery.id().to_owned()));
+        }
+    }
+    assert_eq!(
+        delivered.iter().map(|(at, _)| *at).collect::<Vec<_>>(),
+        [2, 52]
+    );
+    assert_ne!(delivered[0].1, delivered[1].1);
+}
+
+#[devkit::test]
+fn the_expiry_notice_fires_before_the_provider_drops_data() {
+    let mut state = state();
+    let mut watch = source_watch();
+    watch.expiring = Some(timestamp(20).unwrap().0);
+    watch.urgent = Some(timestamp(30).unwrap().0);
+    let (first, deadlines) = tick_source(&mut state, &watch, 1, &BTreeMap::new());
+    assert!(first.is_empty());
+    assert_eq!(deadlines["source/source-expiring-test.input"], 20);
+    assert_eq!(deadlines["source/expiring-now-test.input"], 30);
+    let (warning, _) = tick_source(&mut state, &watch, 20, &BTreeMap::new());
+    assert_eq!(warning.len(), 1);
+    assert_eq!(warning[0].fired.channel, ::signals::Channel::Notice);
+    let (urgent, _) = tick_source(&mut state, &watch, 30, &BTreeMap::new());
+    assert_eq!(urgent.len(), 1);
+    assert_eq!(urgent[0].fired.channel, ::signals::Channel::Interrupt);
+}
+
+#[devkit::test]
+fn authored_rule_replaces_shipped_and_withdrawal_restores_it() {
+    let mut state = state();
+    let watch = source_watch();
+    let name = "capture-stalled-test.input";
+    let key = format!("source/{name}");
+    let authored = rule(name, "notice");
+    let active = BTreeMap::from([(
+        name.to_owned(),
+        (
+            authored.event,
+            sinex_model::event_types::signal::RuleWritten {
+                name: name.into(),
+                active: authored.active,
+                withdrawn: false,
+                grants: vec![],
+                written_at: timestamp(2).unwrap(),
+            },
+        ),
+    )]);
+    tick_source(&mut state, &watch, 1, &BTreeMap::new());
+    assert!(state.rules.contains_key(&key));
+    tick_source(&mut state, &watch, 2, &active);
+    assert!(!state.rules.contains_key(&key));
+    tick_source(&mut state, &watch, 3, &BTreeMap::new());
+    assert!(state.rules.contains_key(&key));
 }

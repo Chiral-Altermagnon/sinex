@@ -23,6 +23,7 @@ pub fn steps() -> &'static StepDeclarations {
                     ],
                 )
                 .expect("lifecycle fields match their declaration");
+            steps.sets_state(verb).expect("declared lifecycle step");
         }
         steps
             .declare::<Read>(
@@ -86,6 +87,7 @@ pub fn steps() -> &'static StepDeclarations {
                 ],
             )
             .expect("save fields match their declaration");
+        steps.sets_state("save").expect("declared save step");
         steps
             .declare::<Note>(
                 "note",
@@ -137,3 +139,30 @@ pub fn steps() -> &'static StepDeclarations {
 
 #[cfg(test)]
 mod tests;
+
+/// Re-evaluating a selection like "events | limit 1" after an archive can
+/// move a second reading. Only fixed references still name the same rows.
+/// Saving a definition never executes its selection.
+pub(super) fn fixed_subject(arguments: &serde_json::Value) -> bool {
+    if !arguments["steps"].as_array().is_some_and(|steps| {
+        steps
+            .iter()
+            .any(|step| matches!(step["verb"].as_str(), Some("archive" | "restore" | "undo")))
+    }) {
+        return true;
+    }
+    let fixed = |reference: &serde_json::Value| {
+        reference.as_str().is_some_and(|text| {
+            matches!(
+                sinex_query::parse_reference(text),
+                Ok(sinex_query::Reference::Event(_))
+            ) || text
+                .strip_prefix("op:")
+                .is_some_and(|id| uuid::Uuid::try_parse(id).is_ok())
+        })
+    };
+    fixed(&arguments["selection"])
+        || arguments["references"]
+            .as_array()
+            .is_some_and(|refs| refs.iter().all(fixed))
+}

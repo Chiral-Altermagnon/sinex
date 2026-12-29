@@ -317,7 +317,11 @@ pub(crate) async fn backup_bindings(
 
 /// A saved name belongs to the source and input, independent of which current
 /// parser discovers it. Reconciliation compares only the proposed parser.
-async fn saved(conn: &mut PgConnection, database: &str, host: &str) -> Result<Vec<Binding>> {
+pub(crate) async fn saved(
+    conn: &mut PgConnection,
+    database: &str,
+    host: &str,
+) -> Result<Vec<Binding>> {
     let rows = match sinex_store::bindings::all(conn).await {
         Ok(rows) => rows,
         Err(_) => {
@@ -442,7 +446,7 @@ impl Bindings {
             let unavailable = matches!(
                 input.availability,
                 Availability::Unavailable(cause)
-                    if !matches!(cause, Cause::NotPresent | Cause::NotApplicable)
+                    if !matches!(cause, Cause::NotPresent | Cause::UndeclaredRoot | Cause::NotApplicable)
             );
             if unavailable || coverage.has_reading(&key, host) {
                 use sinex_model::event_types::coverage::{

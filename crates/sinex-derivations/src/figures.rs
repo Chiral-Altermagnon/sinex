@@ -14,7 +14,7 @@
 //! sources' intervals.
 //!
 //! The hourly derivation is keyed by metric and logical day and emits that
-//! day's local hours (23 to 25 of them) from the day's input events. The
+//! day's local hours, cut at the day boundaries, from the day's input events. The
 //! daily derivation is keyed the same way and reads the day's hourly figures,
 //! never the inputs: a day's hours partition it, so counts, seconds and a
 //! ratio's parts add up exactly.
@@ -427,7 +427,14 @@ impl Sum<'_> {
     ) -> MetricFigure {
         let (value, numerator, denominator) = match m.calculation {
             Calculation::Count => (Some(self.value), None, None),
-            Calculation::Seconds { .. } => (Some(self.value + union_secs(&self.spans)), None, None),
+            Calculation::Seconds { .. } => {
+                // Round once after summing the disjoint nanosecond lengths.
+                let ns: i128 = crate::activity::union_ranges(self.spans.clone())
+                    .into_iter()
+                    .map(|(start, end)| end - start)
+                    .sum();
+                (Some(self.value + ns as f64 / 1e9), None, None)
+            }
             Calculation::Ratio { .. } => (
                 (!self.unknown_numerator && !self.unknown_denominator && self.denominator > 0.0)
                     .then(|| self.numerator / self.denominator),
@@ -449,28 +456,6 @@ impl Sum<'_> {
             rows: self.rows,
         }
     }
-}
-
-/// The length of a union of spans, in seconds.
-fn union_secs(spans: &[(i128, i128)]) -> f64 {
-    let mut sorted = spans.to_vec();
-    sorted.sort_unstable();
-    let mut total = 0i128;
-    let mut current: Option<(i128, i128)> = None;
-    for (s, e) in sorted {
-        match &mut current {
-            Some((_, ce)) if s <= *ce => *ce = (*ce).max(e),
-            _ => {
-                if let Some((cs, ce)) = current.replace((s, e)) {
-                    total += ce - cs;
-                }
-            }
-        }
-    }
-    if let Some((cs, ce)) = current {
-        total += ce - cs;
-    }
-    total as f64 / 1e9
 }
 
 /// One figure per breakdown: the total under `("", "")`, then one per value
@@ -518,7 +503,7 @@ pub struct DailyMetrics;
 impl Keyed for HourlyMetrics {
     type Key = MetricDayKey;
     const NAME: &'static str = "metric.hourly";
-    const VERSION: u32 = 4;
+    const VERSION: u32 = 5;
     const USES_TIME_SETTINGS: bool = true;
     // Every type some metric counts (a test checks the list); `keys_for`
     // picks the metrics.

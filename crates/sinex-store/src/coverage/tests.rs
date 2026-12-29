@@ -174,6 +174,57 @@ async fn an_empty_answer_over_an_unobserved_interval_is_unknown(db: devkit::pg::
     assert_eq!(named.sources[0].unknown_hours, 1);
 }
 
+#[devkit::test]
+async fn a_continued_page_keeps_its_hours_after_another_commit(db: devkit::pg::TestDatabase) {
+    let mut admit = crate::AdmissionContext::connect(&db.url(None))
+        .await
+        .unwrap();
+    let mut conn = PgConnection::connect(&db.url(None)).await.unwrap();
+    let ids = admit_commands(&mut admit, &[("first", "/")]).await;
+    catch_up(&mut conn).await;
+    let query = "events where when >= 2026-09-14 08:00 AND when < 2026-09-14 10:00 | sort by when";
+    let ctx = sinex_query::Context::utc("2026-09-15T00:00:00Z".parse().unwrap());
+    let mut page = crate::query::Page {
+        size: Some(1),
+        total: true,
+        cursor: None,
+    };
+    let first = crate::query::run(&mut conn, query, None, &ctx, &page)
+        .await
+        .unwrap();
+    page.cursor = Some(first.page.cursor.unwrap());
+    let before = first.coverage.unwrap();
+    assert_eq!(before.sources.len(), 2);
+    assert!(before.sources.iter().all(|s| s.captured_hours == 1));
+
+    // Keep an occupied hour, add another, then remove its reading's payload.
+    let later = admit_commands_at(&mut admit, &[("same", "/"), ("later", "/")], 1, |i| {
+        Timestamp::from_unix_secs(1_789_372_800 + i as i64 * 3600).unwrap()
+    })
+    .await;
+    catch_up(&mut conn).await;
+    let next = crate::query::run(&mut conn, query, None, &ctx, &page)
+        .await
+        .unwrap();
+    assert_eq!((next.total, next.rows.len()), (2, 1));
+    assert_eq!(next.coverage.unwrap(), before);
+    // Tombstoning invalidates cursors. Check the original cut explicitly.
+    tombstone(&mut conn, later[1].1).await;
+    for act in [Act::Archive, Act::Restore] {
+        let result = crate::lifecycle::tests::move_events(
+            &mut conn,
+            act,
+            vec![EventId(ids[0].1)],
+            &NoDerivations,
+        )
+        .await;
+        assert!(matches!(result, Ended::Ok { .. }));
+    }
+    catch_up(&mut conn).await;
+    let old = format!("{query} | as of seq {}", before.through);
+    assert_eq!(facet_of(&mut conn, &old).await.1, before);
+}
+
 /// A recorded gap keeps its interval and reason after a later read admits
 /// readings from inside it: the hour those readings fill is captured, the
 /// rest of the gap stays a gap, and nothing past it is invented.
@@ -183,7 +234,7 @@ async fn a_later_read_never_fills_a_gap(db: devkit::pg::TestDatabase) {
         .await
         .unwrap();
     let mut conn = PgConnection::connect(&db.url(None)).await.unwrap();
-    admit_commands(&mut admit, &[("ls", "/")]).await;
+    let first = admit_commands(&mut admit, &[("ls", "/")]).await;
     admit_gap(&mut admit).await;
     catch_up(&mut conn).await;
     let query = "events where source = terminal.atuin AND when >= 2026-09-14 08:00 AND when < 2026-09-14 12:00";
@@ -217,6 +268,18 @@ async fn a_later_read_never_fills_a_gap(db: devkit::pg::TestDatabase) {
         (2, 1, 1)
     );
     assert_eq!(atuin.gaps, recorded);
+    let historical = format!("{query} | as of seq {}", before.through);
+    assert_eq!(facet_of(&mut conn, &historical).await.1, before);
+    // The 09:40 reading occupies the hour even for a slice ending at 09:35.
+    let slice = "events where source = terminal.atuin AND event_type = command.executed AND when >= 2026-09-14 09:30 AND when < 2026-09-14 09:35";
+    let (total, partial) = facet_of(&mut conn, slice).await;
+    let row = &partial.sources[0];
+    assert_eq!((total, row.captured_hours, row.gap_hours), (0, 1, 0));
+    tombstone(&mut conn, first[0].1).await;
+    catch_up(&mut conn).await;
+    assert_eq!(facet_of(&mut conn, &historical).await.1, before);
+    let earlier = format!("{slice} | as of seq {}", after.through);
+    assert_eq!(facet_of(&mut conn, &earlier).await.1, partial);
 }
 
 /// `terminal.atuin` is a continuous source silent for at most two hours, and
@@ -319,8 +382,330 @@ async fn a_failed_read_breaks_the_live_stretch(db: devkit::pg::TestDatabase) {
     .execute(&mut conn)
     .await
     .unwrap();
+    sqlx::query("UPDATE core.counters SET value=1 WHERE name='commit_seq'")
+        .execute(&mut conn)
+        .await
+        .unwrap();
     let (_, facet) = facet_of(&mut conn, QUIET).await;
     let atuin = &facet.sources[0];
     // Live only 08:10-09:50: no whole hour.
     assert_eq!((atuin.empty_hours, atuin.unknown_hours), (0, 5));
+}
+
+#[devkit::test]
+async fn a_producer_stall_covers_a_window_with_no_delivery(db: devkit::pg::TestDatabase) {
+    let mut conn = PgConnection::connect(&db.url(None)).await.unwrap();
+    live_atuin(&mut conn).await;
+    let text = "events where source = terminal.atuin AND when >= 2026-09-14 14:00 AND when < 2026-09-14 15:00";
+    let (_, before) = facet_of(&mut conn, text).await;
+    let first = &before.sources[0];
+    assert_eq!((first.gap_hours, first.unknown_hours), (1, 0));
+    assert_eq!(
+        first.gaps,
+        [RecordedGap {
+            from: Some("2026-09-14T13:40:00.000001Z".into()),
+            to: None,
+            reason: "stalled".into(),
+        }]
+    );
+    sqlx::query(
+        "INSERT INTO core.ingress_frames (producer,frame,outcome,received_at,source_name)
+        VALUES ('fixture','recovery','{}','2026-09-14T16:30:00Z','terminal.atuin')",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    let (_, after) = facet_of(&mut conn, text).await;
+    assert_eq!(
+        after.sources[0].gaps[0].to.as_deref(),
+        Some("2026-09-14T16:30:00Z")
+    );
+}
+
+#[devkit::test]
+async fn the_grid_fill_recall_and_comparison_use_the_same_hours(db: devkit::pg::TestDatabase) {
+    let mut admit = crate::AdmissionContext::connect(&db.url(None))
+        .await
+        .unwrap();
+    let mut conn = PgConnection::connect(&db.url(None)).await.unwrap();
+    admit_commands(&mut admit, &[("one", "/")]).await;
+    catch_up(&mut conn).await;
+    let ctx = sinex_query::Context::utc("2026-09-15T00:00:00Z".parse().unwrap());
+    let scope = CoverageScope {
+        from: "2026-09-14T08:00:00Z".parse().unwrap(),
+        to: "2026-09-14T10:00:00Z".parse().unwrap(),
+        kinds: None,
+        sources: None,
+    };
+    let rows = crate::query::source_rows(&mut conn, &ctx, false)
+        .await
+        .unwrap();
+    let row = rows
+        .iter()
+        .find(|r| r["binding"] == "terminal.atuin")
+        .unwrap();
+    let newest: jiff::Timestamp = row["last_captured_hour"].as_str().unwrap().parse().unwrap();
+    assert_eq!(newest, scope.from);
+    for text in [
+        "events where source = terminal.atuin AND when >= 2026-09-14 08:00 AND when < 2026-09-14 10:00",
+        "events where source = terminal.atuin AND when >= 2026-09-14 08:00 AND when < 2026-09-14 10:00 | group by hour(when) | count | fill",
+        "recall sinex:window/2026-09-14T08:00:00Z/2026-09-14T10:00:00Z",
+    ] {
+        let (_, facet) = facet_of(&mut conn, text).await;
+        let row = facet
+            .sources
+            .iter()
+            .find(|r| r.source == "terminal.atuin")
+            .unwrap();
+        assert_eq!(row.captured_hours, 1, "{text}");
+    }
+    let right = "derive.shell-fusion";
+    assert!(
+        compare_hours(&mut conn, &scope, "terminal.atuin", right)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    sqlx::query(
+        "INSERT INTO core.coverage_hours (source,hour,event_type,class,readings)
+        VALUES ('terminal.atuin','2026-09-14T09:00:00Z','command.executed','open',4)",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    let changed = compare_hours(&mut conn, &scope, "terminal.atuin", right)
+        .await
+        .unwrap();
+    assert_eq!(changed.len(), 1);
+    assert_eq!(changed[0].hour, "2026-09-14T09:00:00Z");
+    assert_eq!(changed[0].readings["terminal.atuin"], Some(4));
+    assert_eq!(changed[0].readings[right], None);
+}
+
+#[devkit::test]
+async fn a_later_source_does_not_join_a_historical_answer(db: devkit::pg::TestDatabase) {
+    let mut admit = crate::AdmissionContext::connect(&db.url(None))
+        .await
+        .unwrap();
+    let mut conn = PgConnection::connect(&db.url(None)).await.unwrap();
+    admit_gap(&mut admit).await;
+    let position = catch_up(&mut conn).await;
+    let all = "events where when >= 2026-09-14 08:00 AND when < 2026-09-14 12:00";
+    let (_, original) = facet_of(&mut conn, all).await;
+    assert_eq!(original.sources.len(), 1);
+    let query = "events where event_type = command.executed AND when >= 2026-09-14 08:00 AND when < 2026-09-14 12:00";
+    let (_, before) = facet_of(&mut conn, query).await;
+    assert!(before.sources.is_empty());
+    admit_commands(&mut admit, &[("later", "/")]).await;
+    catch_up(&mut conn).await;
+    let past = format!("{all} | as of seq {position}");
+    assert_eq!(facet_of(&mut conn, &past).await.1, original);
+    let (_, earlier) = facet_of(&mut conn, &format!("{query} | as of seq {position}")).await;
+    assert_eq!(earlier, before);
+    sqlx::query("DELETE FROM core.coverage_hours")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    crate::commit_log::rewind_consumer_position(&mut conn, CONSUMER, 0)
+        .await
+        .unwrap();
+    let (_, earlier) = facet_of(&mut conn, &format!("{query} | as of seq {position}")).await;
+    assert_eq!(
+        earlier,
+        CoverageFacet {
+            through: 0,
+            ..before
+        }
+    );
+    let (_, lagging) = facet_of(&mut conn, &past).await;
+    assert_eq!(
+        lagging,
+        CoverageFacet {
+            through: 0,
+            ..original
+        }
+    );
+}
+
+/// No historical source counter distinguishes an archived gap alone
+/// from a source first observed after the cut. Neither supplies an hour.
+#[devkit::test]
+async fn an_archived_gap_alone_cannot_establish_a_discovered_source(db: devkit::pg::TestDatabase) {
+    let mut admit = crate::AdmissionContext::connect(&db.url(None))
+        .await
+        .unwrap();
+    let mut conn = PgConnection::connect(&db.url(None)).await.unwrap();
+    admit_gap(&mut admit).await;
+    let id: Uuid =
+        sqlx::query_scalar("SELECT id FROM core.events WHERE event_type = 'capture.gap'")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+    let ended = crate::lifecycle::tests::move_events(
+        &mut conn,
+        Act::Archive,
+        vec![EventId(id)],
+        &NoDerivations,
+    )
+    .await;
+    assert!(matches!(ended, Ended::Ok { .. }));
+    let cut = catch_up(&mut conn).await;
+    admit_commands(&mut admit, &[("later", "/")]).await;
+    catch_up(&mut conn).await;
+    let range = format!("when >= 2026-09-14 08:00 AND when < 2026-09-14 12:00 | as of seq {cut}");
+    let (_, all) = facet_of(&mut conn, &format!("events where {range}")).await;
+    assert!(all.sources.is_empty(), "{all:?}");
+    let (_, named) = facet_of(
+        &mut conn,
+        &format!("events where source = terminal.atuin AND {range}"),
+    )
+    .await;
+    assert_eq!(named.sources.len(), 1);
+    assert_eq!(named.sources[0].unknown_hours, 4);
+}
+
+#[devkit::test]
+async fn an_inclusive_end_includes_the_hour_starting_there(db: devkit::pg::TestDatabase) {
+    let mut admit = crate::AdmissionContext::connect(&db.url(None))
+        .await
+        .unwrap();
+    let mut conn = PgConnection::connect(&db.url(None)).await.unwrap();
+    admit_commands(&mut admit, &[("at-start", "/")]).await;
+    catch_up(&mut conn).await;
+    let (total, facet) = facet_of(&mut conn,
+        "events where event_type = command.executed AND when >= 2026-09-14 07:00 AND when <= 2026-09-14 08:00").await;
+    let source = &facet.sources[0];
+    assert_eq!((total, source.hours, source.captured_hours), (1, 2, 1));
+}
+
+/// All three sources share a chunk. The old source has just one contact
+/// before the query, the pair has two, and dense reports every other second.
+async fn native_contacts(conn: &mut PgConnection) {
+    sqlx::raw_sql(
+        "SET TIME ZONE 'Europe/Warsaw';
+         INSERT INTO registry.sources(name,shapes,version,event_types,purpose,expectation,silent_after)
+         SELECT name,ARRAY['live-stream'],1,ARRAY['fixture.contact'],'synthetic','continuous',interval '1 hour'
+         FROM unnest(ARRAY['test.old','test.pair','test.dense']) s(name);
+         INSERT INTO core.events(id,event_type,kind_version,source,run_id,material_id,record_offset,
+            ts_quality,commit_seq,payload,reading_order,record_hash,class)
+         SELECT (lpad(to_hex(1789372800000::bigint + n * 1000),12,'0') ||
+                CASE WHEN n = 14400 THEN '7fffbfffffffffffffff' ELSE '70008000000000000000' END)::uuid,
+            'fixture.contact',1,
+            CASE WHEN n IN (0,14400) THEN 'test.pair' WHEN n = 2 THEN 'test.old'
+                 WHEN n % 2 = 0 THEN 'test.dense' ELSE 'test.unrelated' END,
+            uuidv7(),uuidv7(),0,'unknown',n+1,'{}',1,decode(repeat('01',32),'hex'),
+            CASE WHEN n = 14400 THEN 'guarded' ELSE 'open' END
+         FROM generate_series(0,14400) n;
+         INSERT INTO core.source_counts(source, events, last_seen)
+           SELECT source, count(*), max(ts_coided) FROM core.events GROUP BY source;
+         INSERT INTO audit.archive_changes(event_id,commit_seq,archived,reason)
+           SELECT id,14402,true,'archive' FROM core.events WHERE commit_seq=14401;
+         INSERT INTO audit.archive_changes(event_id,commit_seq,archived,reason)
+           SELECT id,14403,false,'restore' FROM core.events WHERE commit_seq=14401;
+         UPDATE core.counters SET value=14403 WHERE name='commit_seq';
+         ANALYZE core.events; ANALYZE core.source_counts;",
+    )
+    .execute(conn)
+    .await
+    .unwrap();
+}
+
+#[devkit::test]
+async fn only_the_last_visible_native_contact_can_start_a_stall(db: devkit::pg::TestDatabase) {
+    let mut conn = PgConnection::connect(&db.url(None)).await.unwrap();
+    native_contacts(&mut conn).await;
+    let scope = CoverageScope {
+        from: "2026-09-14T08:00:00Z".parse().unwrap(),
+        to: "2026-09-14T15:00:00Z".parse().unwrap(),
+        kinds: None,
+        sources: Some(["test.pair".to_owned()].into()),
+    };
+    let before = "2026-09-14T11:00:00Z".parse().unwrap();
+    // Two admissions at 08:00 and 12:00 do not give a history of native
+    // contacts. Never infer a gap between them, even at an older cut.
+    for (cut, grants, now, expected) in [
+        (14_400, "guarded", scope.to, 0),
+        (14_401, "guarded", before, 0),
+        (14_401, "", scope.to, 0),
+        (14_401, "guarded", scope.to, 2),
+        (14_402, "guarded", scope.to, 0),
+        (14_403, "guarded", scope.to, 2),
+    ] {
+        crate::query::set_grants(&mut conn, grants).await.unwrap();
+        let reply = facet(&mut conn, &scope, cut, 14_403, now).await.unwrap();
+        let row = &reply.sources[0];
+        assert_eq!(
+            (row.gap_hours, row.empty_hours, row.unknown_hours),
+            (expected, 0, 7 - expected),
+            "at {cut} with {grants}"
+        );
+        if expected > 0 {
+            assert_eq!(row.gaps.len(), 1);
+            assert_eq!(
+                row.gaps[0].from.as_deref(),
+                Some("2026-09-14T13:00:00.000001Z")
+            );
+            assert!(row.gaps[0].to.is_none());
+        } else {
+            assert!(row.gaps.is_empty());
+        }
+    }
+}
+
+#[devkit::test]
+async fn native_contact_work_does_not_follow_the_size_of_the_window(db: devkit::pg::TestDatabase) {
+    let mut conn = PgConnection::connect(&db.url(None)).await.unwrap();
+    native_contacts(&mut conn).await;
+    let sources = ["test.dense".to_owned(), "test.old".to_owned()];
+    let from = OffsetDateTime::from_unix_timestamp(1_789_372_800 + 3600).unwrap();
+    let to = from + time::Duration::hours(6);
+    let cut = 14_403_i64;
+    let intervals = evidence(&mut conn, &sources, from, to, to, cut)
+        .await
+        .unwrap();
+    assert_eq!(intervals.len(), 2);
+    assert!(intervals.iter().all(|i| i.stalled && i.end.is_none()));
+    assert_eq!(intervals[1].source, "test.old");
+    assert_eq!(
+        text(micros(intervals[1].start)),
+        "2026-09-14T09:00:02.000001Z"
+    );
+
+    // Explain the checked query actually run above with the same bindings.
+    let sql: String = sqlx::query_scalar(
+        "SELECT statement FROM pg_prepared_statements WHERE statement LIKE 'WITH policy AS (%'",
+    )
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    let plan: serde_json::Value = sqlx::query_scalar(&format!(
+        "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON, TIMING OFF) {sql}"
+    ))
+    .bind(sources.as_slice())
+    .bind(from)
+    .bind(to)
+    .bind(to)
+    .bind(cut)
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    let mut work = 0.0;
+    let mut nodes = vec![&plan[0]["Plan"]];
+    while let Some(node) = nodes.pop() {
+        if node["Relation Name"]
+            .as_str()
+            .is_some_and(|r| r == "events" || r.starts_with("_hyper_"))
+        {
+            work += (node["Actual Rows"].as_f64().unwrap()
+                + node["Rows Removed by Filter"].as_f64().unwrap_or_default())
+                * node["Actual Loops"].as_f64().unwrap();
+        }
+        if let Some(children) = node["Plans"].as_array() {
+            nodes.extend(children);
+        }
+    }
+    assert!(
+        (1.0..=8.0).contains(&work),
+        "event rows visited: {work}; {plan}"
+    );
 }

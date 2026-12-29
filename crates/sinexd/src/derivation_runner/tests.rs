@@ -31,7 +31,9 @@ impl DerivationRunner {
             per_event,
             readers_stop: Default::default(),
         };
-        let mut built = Catalog::declared().built_names();
+        let mut built = Catalog::declared(&Default::default())
+            .unwrap()
+            .built_names();
         built.extend(active.names());
         Self::start(read, writer, active, &built, host, time_settings, build).await
     }
@@ -124,7 +126,7 @@ struct World {
 
 impl World {
     async fn new(db: devkit::pg::TestDatabase) -> Self {
-        Self::with_keys(db, sinex_derivations::keyed()).await
+        Self::with_keys(db, sinex_derivations::keyed_with(&Default::default())).await
     }
 
     /// A world whose writer marks the keys of `keyed` dirty.
@@ -154,10 +156,14 @@ impl World {
         let connection = <sqlx::PgConnection as sqlx::Connection>::connect(&url)
             .await
             .unwrap();
+        let mut connection = writer::claim(connection).await.unwrap();
+        crate::catalog::install_built_in_sources(&mut connection)
+            .await
+            .unwrap();
         let (handle, queues) = writer::channels();
         let task = tokio::spawn(writer::run(
             url.clone(),
-            writer::claim(connection).await.unwrap(),
+            connection,
             queues,
             Arc::new(keys),
             blobs,
@@ -223,7 +229,8 @@ impl World {
     }
 
     async fn runner(&self) -> DerivationRunner {
-        self.driver_with(sinex_derivations::keyed(), vec![]).await
+        self.driver_with(sinex_derivations::keyed_with(&Default::default()), vec![])
+            .await
     }
 
     async fn driver_with(
@@ -501,7 +508,7 @@ async fn waiting_key_remains_eligible_for_late_input(db: devkit::pg::TestDatabas
 
 #[devkit::test]
 fn derivations_rank_after_the_derivations_they_read() {
-    let catalog: Vec<Derivation> = sinex_derivations::keyed()
+    let catalog: Vec<Derivation> = sinex_derivations::keyed_with(&Default::default())
         .iter()
         .map(|d| Derivation {
             name: d.name().to_owned(),
@@ -558,8 +565,18 @@ async fn a_busy_lower_rank_does_not_hold_back_a_higher_rank(db: devkit::pg::Test
 async fn telemetry_samples_carry_each_derivations_work_since_the_previous_sample(
     db: devkit::pg::TestDatabase,
 ) {
-    use sinex_source_core::drivers::live_stream::{Rotation, SpoolWriter, received};
-    let w = World::new(db).await;
+    use sinex_source_core::drivers::live_stream::{
+        Rotation, SpoolWriter, segment_records, segments,
+    };
+    use sinex_sources::sources::telemetry::{FORMAT, SPEC};
+    let store = tempfile::tempdir().unwrap();
+    let blobs = Blobs::open(store.path()).unwrap();
+    let w = World::with_store(
+        db,
+        sinex_derivations::keyed_with(&Default::default()),
+        Some(blobs.clone()),
+    )
+    .await;
     w.admit(vec![atuin("1", "make", 0, 0, 1), zsh("make", 1, 10)])
         .await;
     let mut d = w.runner().await;
@@ -580,8 +597,8 @@ async fn telemetry_samples_carry_each_derivations_work_since_the_previous_sample
     let confirmed = subjects.confirmed_stream();
     let mut conn = PgConnection::connect(&w.url).await.unwrap();
     // One sample's derivation measures by name.
+    let dir = tempfile::tempdir().unwrap();
     let mut sample = async |work: &mut crate::telemetry::DerivationWork| {
-        let dir = tempfile::tempdir().unwrap();
         let mut spool = SpoolWriter::open(dir.path(), Rotation::default()).unwrap();
         crate::telemetry::sample(
             &mut conn,
@@ -595,18 +612,12 @@ async fn telemetry_samples_carry_each_derivations_work_since_the_previous_sample
         .unwrap();
         drop(spool);
         let mut measures = BTreeMap::new();
-        for entry in std::fs::read_dir(dir.path()).unwrap() {
-            for line in std::fs::read_to_string(entry.unwrap().path())
-                .unwrap()
-                .lines()
-            {
-                let record: serde_json::Map<String, Value> = serde_json::from_str(line).unwrap();
-                let (_, bytes) = received(&record).unwrap();
-                let sample: sinex_sources::sources::telemetry::Sample =
-                    serde_json::from_slice(&bytes).unwrap();
-                if sample.component == "derivation" {
-                    measures.insert(sample.name, sample.measures);
-                }
+        let last = *segments(dir.path()).unwrap().last().unwrap();
+        for record in segment_records(dir.path(), last).unwrap() {
+            let sample: sinex_sources::sources::telemetry::Sample =
+                serde_json::from_slice(&record.unwrap().bytes).unwrap();
+            if sample.component == "derivation" {
+                measures.insert(sample.name, sample.measures);
             }
         }
         measures
@@ -651,6 +662,38 @@ async fn telemetry_samples_carry_each_derivations_work_since_the_previous_sample
             assert!(!measures.contains_key(figure), "{name} {figure}");
         }
     }
+
+    // The operator reads the admitted samples through the telemetry relation.
+    // No work has six numeric zeroes. A stopped producer has six nulls.
+    let binding = sinex_source_core::Binding::of(
+        &SPEC,
+        dir.path(),
+        sinex_source_core::Settings::new("fixture"),
+    );
+    let reader = crate::binding_reader::BindingReader::new(&FORMAT, binding).unwrap();
+    crate::binding_reader::once(&mut conn, &blobs, &w.handle, vec![reader])
+        .await
+        .unwrap();
+    let answer = sinex_store::query::run(
+        &mut conn,
+        "telemetry where component = derivation AND name = command.fusion \
+         | fields keys_computed, inputs_read, outputs_written, read_s, compute_s, write_s",
+        None,
+        &sinex_query::Context::utc(jiff::Timestamp::now()),
+        &sinex_store::query::Page::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(answer.rows.len(), 3);
+    for expected in [Some(fusion), Some(&second["command.fusion"]), None] {
+        assert!(
+            answer.rows.iter().any(|row| FIGURES
+                .iter()
+                .all(|&figure| { row[figure].as_f64() == expected.map(|sample| sample[figure]) })),
+            "{expected:?} in {:?}",
+            answer.rows
+        );
+    }
 }
 
 #[devkit::test]
@@ -673,7 +716,7 @@ async fn a_key_dirtied_again_stays_dirty(db: devkit::pg::TestDatabase) {
             derivation: "command.fusion".into(),
             scope: DerivedScope::Keys {
                 position: 0,
-                keys: vec![sinex_store::ComputedKey {
+                keys: vec![sinex_model::batch::ComputedKey {
                     key: key.clone(),
                     dirty_seq: 0,
                     wait: None,
@@ -681,8 +724,7 @@ async fn a_key_dirtied_again_stays_dirty(db: devkit::pg::TestDatabase) {
                 }],
                 read: Default::default(),
                 replaces_at_most: None,
-            }
-            .to_value(),
+            },
         },
         records: vec![RecordOutcome::Events {
             location: None,
@@ -1201,7 +1243,7 @@ async fn an_interrupted_switch_preserves_selection_until_the_next_explicit_switc
     let mut stopped = DerivationRunner::start_for_test(
         read,
         stopped,
-        sinex_derivations::keyed()
+        sinex_derivations::keyed_with(&Default::default())
             .into_iter()
             .map(Arc::from)
             .collect(),
@@ -1270,3 +1312,66 @@ mod refusals;
 mod measure;
 
 mod windows;
+
+#[devkit::test]
+async fn trials_count_a_restored_input_once_at_its_latest_visibility(db: devkit::pg::TestDatabase) {
+    let w = World::with_keys(db, vec![]).await;
+    let input = zsh("a", 0, 1);
+    let id = input.id;
+    w.admit(vec![input]).await;
+    let mut d = w.driver_with(vec![], vec![Box::new(Echo)]).await;
+    d.catch_up().await.unwrap();
+    w.moved(Act::Archive, vec![id]).await;
+    w.moved(Act::Restore, vec![id]).await;
+    let one = d.compare("test.echo", None, 1).await.unwrap();
+    assert_eq!((one.keys, one.behind), (1, 1));
+    w.admit(vec![zsh("b", 10, 2)]).await;
+    let two = d.compare("test.echo", None, 1).await.unwrap();
+    assert_eq!((two.keys, two.behind), (2, 2));
+    d.catch_up().await.unwrap();
+    let settled = d.compare("test.echo", None, 1).await.unwrap();
+    assert_eq!((settled.keys, settled.behind, settled.same), (2, 0, 2));
+}
+
+/// Archive the input and its derived child after selection, during the trial.
+#[devkit::test(multi_thread)]
+async fn archiving_during_a_trial_cannot_create_an_addition(db: devkit::pg::TestDatabase) {
+    struct ArchiveOnRead(Arc<World>);
+    impl sinex_derivations::PerEvent for ArchiveOnRead {
+        const NAME: &'static str = "test.echo";
+        const VERSION: u32 = 1;
+        const INPUTS: &'static [&'static str] = &["command.imported"];
+        const OUTPUTS: &'static [&'static str] = &["command.fused"];
+
+        fn derive(&self, input: Input<'_>, env: &Env) -> Result<Vec<Event>, ComputationError> {
+            tokio::runtime::Handle::current()
+                .block_on(self.0.moved(Act::Archive, vec![input.event.id]));
+            sinex_derivations::PerEvent::derive(&Echo, input, env)
+        }
+    }
+
+    let w = Arc::new(World::with_keys(db, vec![]).await);
+    w.admit(vec![zsh("a", 0, 1)]).await;
+    let mut d = w.driver_with(vec![], vec![Box::new(Echo)]).await;
+    d.catch_up().await.unwrap();
+    d.per_event[0] = Arc::new(ArchiveOnRead(w.clone()));
+    let trial = d.compare("test.echo", None, 1).await.unwrap();
+    assert_eq!((trial.keys, trial.same, trial.added), (1, 1, 0));
+    assert!(w.live::<CommandFused>().await.is_empty());
+    assert_eq!(d.compare("test.echo", None, 1).await.unwrap().keys, 0);
+}
+
+#[devkit::test]
+async fn trial_pages_resume_after_the_last_pair_that_fit(db: devkit::pg::TestDatabase) {
+    let w = World::with_keys(db, vec![]).await;
+    w.admit(vec![zsh("a", 0, 1), zsh("b", 1, 2), zsh("c", 2, 3)])
+        .await;
+    let mut d = w.driver_with(vec![], vec![Box::new(Echo)]).await;
+    d.catch_up().await.unwrap();
+    let mut trial = Comparison::default();
+    // Admit the first pair even if it is oversized, then fetch the next page.
+    d.compare_per_event(0, &d.env(), &mut trial, 1)
+        .await
+        .unwrap();
+    assert_eq!((trial.keys, trial.same, trial.behind), (3, 3, 0));
+}

@@ -58,23 +58,27 @@ async fn confirmed_stream(
     conn: &mut PgConnection,
     js: &jetstream::Context,
     subjects: &Subjects,
+    bytes: i64,
 ) -> Result<stream::Stream> {
     match js.get_stream(subjects.confirmed_stream()).await {
         Ok(found) => {
             read_stream_start(&found)?.validate(conn).await?;
-            keep_every_delivery(js, found).await
+            keep_declared_limits(js, found, bytes).await
         }
         Err(error) if matches!(error.kind(),jetstream::context::GetStreamErrorKind::JetStream(ref e) if e.error_code()==jetstream::ErrorCode::STREAM_NOT_FOUND) =>
         {
             let stream_start = commit_log::StreamStart::establish(conn).await?;
-            let mut config = stream::Config {
-                name: subjects.confirmed_stream(),
-                subjects: vec![subjects.confirmed_all()],
-                storage: stream::StorageType::File,
-                retention: stream::RetentionPolicy::Limits,
-                duplicate_window: Duration::from_secs(120),
-                ..Default::default()
-            };
+            let mut config = retained(
+                stream::Config {
+                    name: subjects.confirmed_stream(),
+                    subjects: vec![subjects.confirmed_all()],
+                    storage: stream::StorageType::File,
+                    retention: stream::RetentionPolicy::Limits,
+                    duplicate_window: Duration::from_secs(120),
+                    ..Default::default()
+                },
+                bytes,
+            );
             config.metadata.insert(CONTRACT_KEY.into(), CONTRACT.into());
             config.metadata.insert(
                 STREAM_START_KEY.into(),
@@ -87,46 +91,58 @@ async fn confirmed_stream(
         Err(error) => Err(Error::from(error).within("confirmed stream")),
     }
 }
-/// The confirmed stream keeps every delivery after its start: no age,
-/// count or size limit removes one. A stream provisioned or edited with such
-/// a limit has it removed, keeping its instance, start and messages.
-async fn keep_every_delivery(
+// A reference repeats what PostgreSQL keeps. A consumer whose completion
+// marker has left takes a new snapshot, so the oldest deliveries can go first.
+fn retained(config: stream::Config, bytes: i64) -> stream::Config {
+    stream::Config {
+        discard: stream::DiscardPolicy::Old,
+        max_age: Duration::ZERO,
+        max_messages: -1,
+        max_messages_per_subject: -1,
+        max_bytes: bytes,
+        ..config
+    }
+}
+
+/// Give a stream provisioned or edited with other limits the declared ones,
+/// keeping its instance and start.
+async fn keep_declared_limits(
     js: &jetstream::Context,
-    mut found: stream::Stream,
+    found: stream::Stream,
+    bytes: i64,
 ) -> Result<stream::Stream> {
     let config = &found.cached_info().config;
-    if config.max_age.is_zero()
+    if config.discard == stream::DiscardPolicy::Old
+        && config.max_age.is_zero()
         && config.max_messages < 0
-        && config.max_bytes < 0
         && config.max_messages_per_subject < 0
+        && config.max_bytes == bytes
     {
         return Ok(found);
     }
-    let mut config = config.clone();
-    config.max_age = Duration::ZERO;
-    config.max_messages = -1;
-    config.max_bytes = -1;
-    config.max_messages_per_subject = -1;
     let name = config.name.clone();
-    js.update_stream(config)
+    js.update_stream(retained(config.clone(), bytes))
         .await
         .map_err(|e| Error::from(e).within("confirmed stream limits"))?;
-    eprintln!("sinexd: removed delivery limits from confirmed stream {name}");
-    found = js
-        .get_stream(name)
+    eprintln!("sinexd: set the declared limits of confirmed stream {name}");
+    js.get_stream(name)
         .await
-        .map_err(|e| Error::from(e).within("confirmed stream"))?;
-    Ok(found)
+        .map_err(|e| Error::from(e).within("confirmed stream"))
 }
 
-/// Create the stream at a fresh start position, or check the existing stream
-/// instance.
+// JetStream counts every stream's full reservation against the shared test broker.
+#[cfg(test)]
+const TEST_BYTES: i64 = 8 << 20;
+
+#[cfg(test)]
 pub(crate) async fn ensure_stream(
     conn: &mut PgConnection,
     js: &jetstream::Context,
     subjects: &Subjects,
 ) -> Result<()> {
-    confirmed_stream(conn, js, subjects).await.map(drop)
+    confirmed_stream(conn, js, subjects, TEST_BYTES)
+        .await
+        .map(drop)
 }
 
 pub(crate) fn stream_instance(stream: &stream::Stream) -> String {
@@ -197,6 +213,7 @@ pub(crate) async fn run(
     mut conn: PgConnection,
     js: jetstream::Context,
     subjects: Subjects,
+    bytes: i64,
     mut commits: watch::Receiver<u64>,
     mut stop: watch::Receiver<bool>,
     report_timings: bool,
@@ -217,7 +234,7 @@ pub(crate) async fn run(
             result = async {
                 let current = match &mut session {
                     Some(current) => current,
-                    None => session.insert(Session::open(&mut conn, &js, &subjects).await?),
+                    None => session.insert(Session::open(&mut conn, &js, &subjects, bytes).await?),
                 };
                 current
                     .publish(&mut conn, &js, &subjects, |page| {
@@ -248,23 +265,15 @@ pub(crate) async fn run(
     }
 }
 
-/// Publish everything committed after the saved position, page by page, and
-/// return what was published. Each page's position is saved once JetStream
-/// has acknowledged it. With `report_timings`, each page's timings are also
-/// printed as one JSON line on standard error.
+#[cfg(test)]
 pub(crate) async fn publish_pending(
     conn: &mut PgConnection,
     js: &jetstream::Context,
     subjects: &Subjects,
-    report_timings: bool,
 ) -> Result<Published> {
-    Session::open(conn, js, subjects)
+    Session::open(conn, js, subjects, TEST_BYTES)
         .await?
-        .publish(conn, js, subjects, |page| {
-            if report_timings {
-                report_page_timing(page);
-            }
-        })
+        .publish(conn, js, subjects, |_| {})
         .await
 }
 
@@ -286,17 +295,37 @@ impl Session {
         conn: &mut PgConnection,
         js: &jetstream::Context,
         subjects: &Subjects,
+        bytes: i64,
     ) -> Result<Self> {
-        let stream = confirmed_stream(conn, js, subjects).await?;
+        let stream = confirmed_stream(conn, js, subjects, bytes).await?;
         let stream_start = read_stream_start(&stream)?;
         let consumer = consumer_for(&stream_instance(&stream));
-        let appended = Appended {
+        let mut appended = Appended {
             stream: stream.cached_info().config.name.clone(),
             sequence: stream.cached_info().state.last_sequence,
         };
         let saved = commit_log::consumer_position(conn, &consumer).await?;
-        let position =
-            position_on_stream(conn, &stream, &consumer, saved, stream_start.position).await?;
+        let state = &stream.cached_info().state;
+        let position = if state.messages == 0 && state.last_sequence > 0 {
+            // A purge keeps the instance and its sequence counter. Even an
+            // idle store needs a new message snapshots can resume from.
+            // The old marker ID can still be in the deduplication window.
+            let position = saved.max(stream_start.position);
+            let marker = Confirmed::PositionComplete {
+                commit_seq: position,
+            };
+            let ack = js
+                .publish(
+                    subjects.confirmed_control(),
+                    serde_json::to_vec(&marker)?.into(),
+                )
+                .await?
+                .await?;
+            appended.check(&ack)?;
+            position
+        } else {
+            position_on_stream(conn, &stream, &consumer, saved, stream_start.position).await?
+        };
         Ok(Self {
             stream_start,
             consumer,
@@ -450,7 +479,9 @@ impl Session {
 /// positions they already applied.
 ///
 /// Normally the newest message is the marker itself; the walk covers at most
-/// the messages of the one page published after it.
+/// the messages of the one page published after it. A stream that no longer
+/// holds a marker (its messages were removed) keeps the saved position: no
+/// consumer can resume across the removal, and each takes a new snapshot.
 async fn position_on_stream(
     conn: &mut PgConnection,
     stream: &stream::Stream,
@@ -458,13 +489,24 @@ async fn position_on_stream(
     saved: i64,
     stream_start: i64,
 ) -> Result<i64> {
-    let last = stream.cached_info().state.last_sequence;
+    let state = &stream.cached_info().state;
+    let last = state.last_sequence;
+    let first = state.first_sequence.max(1);
     let mut marker = None;
     let mut seq = last;
-    while seq > 0 {
-        let message = stream.get_raw_message(seq).await.map_err(|error| {
-            Error::internal(format!("read confirmed stream message {seq}: {error}"))
-        })?;
+    while seq >= first {
+        let message = match stream.get_raw_message(seq).await {
+            Ok(message) => message,
+            Err(error) if error.kind() == stream::RawMessageErrorKind::NoMessageFound => {
+                seq -= 1;
+                continue;
+            }
+            Err(error) => {
+                return Err(Error::internal(format!(
+                    "read confirmed stream message {seq}: {error}"
+                )));
+            }
+        };
         if let Ok(Confirmed::PositionComplete { commit_seq }) =
             serde_json::from_slice::<Confirmed>(&message.payload)
             && commit_seq <= saved
@@ -473,6 +515,9 @@ async fn position_on_stream(
             break;
         }
         seq -= 1;
+    }
+    if marker.is_none() && first > 1 {
+        return Ok(saved.max(stream_start));
     }
     let held = marker.unwrap_or(stream_start).max(stream_start);
     if held < saved {
@@ -664,11 +709,18 @@ pub(crate) async fn publish_all(
     conn: &mut PgConnection,
     js: &jetstream::Context,
     subjects: &Subjects,
+    bytes: i64,
     report_timings: bool,
 ) -> Result<String> {
-    ensure_stream(conn, js, subjects).await?;
+    let mut session = Session::open(conn, js, subjects, bytes).await?;
     let started = Instant::now();
-    let done = publish_pending(conn, js, subjects, report_timings).await?;
+    let done = session
+        .publish(conn, js, subjects, |page| {
+            if report_timings {
+                report_page_timing(page);
+            }
+        })
+        .await?;
     let wall = started.elapsed();
     let rate = if wall.is_zero() {
         0.0

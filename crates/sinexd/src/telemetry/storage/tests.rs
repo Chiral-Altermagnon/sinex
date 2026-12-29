@@ -28,7 +28,7 @@ fn a_shared_filesystem_counts_available_bytes_and_combined_consumption_once() {
             ],
         )
     };
-    // Five hours do not show a day's trend.
+    // Five hours do not establish a trend.
     for hour in 0..=5 {
         let early = observe(hour);
         assert_eq!(early.len(), 3);
@@ -105,6 +105,52 @@ fn space_taken_and_given_back_is_not_growth_but_a_steady_fill_is() {
 }
 
 #[test]
+fn a_rapid_fill_after_three_quiet_days_warns_with_six_hours_still_free() {
+    let mut history = History::default();
+    for hour in 0..=72 {
+        disk(&mut history, hour * HOUR, 114 * GIB);
+    }
+    // At 10 GiB/hour, after five hours 64 GiB will last only 6.4 more.
+    // The full three-day trend alone would still predict over two weeks.
+    for hour in 1..5 {
+        disk(
+            &mut history,
+            (72 + hour) * HOUR,
+            (114 - 10 * hour as u64) * GIB,
+        );
+    }
+    let fill = disk(&mut history, 77 * HOUR, 64 * GIB);
+    assert_eq!(fill.warning(), Some("interrupt"));
+    assert_eq!(fill.first_sample, Some(at(53 * HOUR)));
+    let reading = fill.reading().unwrap();
+    assert_eq!(reading.measures["window_seconds"], 86400.);
+    assert_eq!(
+        reading.measures["seconds_left"],
+        fill.seconds_left.unwrap() as f64
+    );
+}
+
+#[test]
+fn a_quiet_last_day_does_not_hide_a_longer_decline() {
+    let mut history = History::default();
+    for hour in 0..72 {
+        let free = 25 + 2 * (48 - hour).max(0);
+        disk(&mut history, hour * HOUR, free as u64 * GIB);
+    }
+    let paused = disk(&mut history, 72 * HOUR, 25 * GIB);
+    // Earlier 48 hourly samples average 74 GiB, the last 25 average 25 GiB.
+    // Their mean times are 36.5 hours apart.
+    assert_eq!(paused.first_sample, Some(at(0)));
+    assert_eq!(paused.warning(), Some("interrupt"));
+    assert_eq!(
+        paused.runway(),
+        "disk: 18 h 37 min until the filesystem of store is full"
+    );
+    let full = disk(&mut history, 73 * HOUR, 0);
+    assert_eq!(full.runway(), "disk: the filesystem of store is full");
+}
+
+#[test]
 fn a_restart_continues_from_the_stored_samples() {
     let mut running = History::default();
     let samples: Vec<(u64, Timestamp, u64)> = (0..12)
@@ -124,4 +170,32 @@ fn a_restart_continues_from_the_stored_samples() {
     // Samples of a clock that was ahead are dropped, not counted.
     let earlier = disk(&mut restarted, HOUR, 4900);
     assert_eq!(earlier.reason.as_deref(), Some("insufficient history"));
+}
+
+#[test]
+fn a_missing_sample_preserves_the_three_day_window_and_its_low() {
+    let mut history = History::default();
+    for hour in 0..=71 {
+        let free = if hour == 0 { 900 } else { 2000 };
+        disk(&mut history, hour * HOUR, free);
+    }
+    let failed = history.observe(
+        at(72 * HOUR - 60),
+        [("store".into(), Err("unavailable".into()))],
+    );
+    assert_eq!(failed[0].reason.as_deref(), Some("unavailable"));
+    let end = disk(&mut history, 72 * HOUR, 2000);
+    assert_eq!(end.first_sample, Some(at(0)));
+    assert_eq!(end.lowest_available_bytes, Some(900));
+    assert_eq!(end.consumed_bytes, Some(0));
+    assert_eq!(
+        end.reading().unwrap().measures["lowest_available_bytes"],
+        900.
+    );
+    let next = disk(&mut history, 73 * HOUR, 2000);
+    assert_eq!(next.first_sample, Some(at(HOUR)));
+    assert_eq!(next.lowest_available_bytes, Some(2000));
+    let stale = next.current(at(73 * HOUR + 181).unix_ns());
+    assert_eq!(stale.reason.as_deref(), Some("stale observation"));
+    assert!(stale.available_bytes.is_none() && stale.seconds_left.is_none());
 }

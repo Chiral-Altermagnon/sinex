@@ -5,6 +5,7 @@
 use crate::derivation_runner::Catalog;
 use crate::{Error, Result};
 use serde_json::{Value, json};
+use sinex_source_core::{InputFormat, SourceSpec};
 use sqlx::{Connection, PgConnection};
 
 /// Install only the build's built-in catalog while the daemon holds the
@@ -28,9 +29,11 @@ pub(crate) async fn install_built_in_sources(conn: &mut PgConnection) -> Result<
         .map_err(|error| Error::from(error).within("committing source catalog"))
 }
 
-pub(crate) fn catalog() -> Value {
-    let sources: Vec<Value> = sources().into_iter().map(|s| s.to_json()).collect();
-    let catalog = Catalog::declared();
+fn catalog(catalog: &Catalog) -> Value {
+    let sources: Vec<Value> = sources(readers())
+        .into_iter()
+        .map(|s| s.to_json())
+        .collect();
     let keyed = catalog.keyed.iter().map(|d| {
         json!({
             "name": d.name(),
@@ -89,10 +92,18 @@ impl CatalogSource {
     }
 }
 
-fn sources() -> Vec<CatalogSource> {
+fn readers() -> impl Iterator<Item = (&'static InputFormat, Vec<&'static SourceSpec>)> {
+    sinex_sources::sources::formats()
+        .iter()
+        .map(|&format| (format, (format.specs)()))
+}
+
+fn sources<'a>(
+    readers: impl IntoIterator<Item = (&'a InputFormat, Vec<&'a SourceSpec>)>,
+) -> Vec<CatalogSource> {
     let mut out: Vec<CatalogSource> = Vec::new();
-    for format in sinex_sources::sources::formats() {
-        for spec in (format.specs)() {
+    for (format, specs) in readers {
+        for spec in specs {
             let at = match out.iter().position(|s| s.name == spec.name) {
                 Some(at) => at,
                 None => {
@@ -143,7 +154,7 @@ fn sources() -> Vec<CatalogSource> {
 
 /// The sources as `registry.sources` rows.
 pub(crate) fn registry_sources() -> Vec<sinex_store::registry::Source> {
-    sources()
+    sources(readers())
         .into_iter()
         .map(|s| sinex_store::registry::Source {
             name: s.name.to_owned(),
@@ -158,8 +169,8 @@ pub(crate) fn registry_sources() -> Vec<sinex_store::registry::Source> {
 }
 
 /// The catalog as committed: pretty JSON with a trailing newline.
-pub(crate) fn render() -> String {
-    let mut catalog = catalog();
+pub(crate) fn render(derivations: &Catalog) -> String {
+    let mut catalog = catalog(derivations);
     catalog.sort_all_objects();
     let mut text = serde_json::to_string_pretty(&catalog).expect("catalog serializes");
     text.push('\n');
@@ -172,13 +183,19 @@ mod tests;
 /// Every built-in declaration version, without collapsing older formats
 /// into the newest parser selected by the current-source view.
 pub(crate) fn source_declarations() -> Vec<sinex_model::SourceDeclaration> {
-    let kinds = sinex_model::event_types::declarations();
+    declarations(readers(), sinex_model::event_types::declarations())
+}
+
+fn declarations<'a>(
+    readers: impl IntoIterator<Item = (&'a InputFormat, Vec<&'a SourceSpec>)>,
+    kinds: &[sinex_model::KindDeclaration],
+) -> Vec<sinex_model::SourceDeclaration> {
     let mut declarations: std::collections::BTreeMap<
         (String, u32),
         sinex_model::SourceDeclaration,
     > = std::collections::BTreeMap::new();
-    for format in sinex_sources::sources::formats() {
-        for spec in (format.specs)() {
+    for (_, specs) in readers {
+        for spec in specs {
             let declaration = declarations
                 .entry((spec.name.into(), spec.parser_version))
                 .or_insert_with(|| sinex_model::SourceDeclaration {

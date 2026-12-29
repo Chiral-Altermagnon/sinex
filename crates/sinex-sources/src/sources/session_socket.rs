@@ -1,6 +1,6 @@
 //! Producers inside the session that cannot speak NATS themselves (a Neovim
 //! plugin, a kitty watcher) write one JSON object per line to a Unix socket
-//! `sinex-session` listens on. Capture spools each line as received, on
+//! `sinex-session` listens on. Capture spools each nonempty line as received, on
 //! `LiveStream`, and `sinex-session run` produces the spool over the NATS
 //! ingress like every other session source. The integrations are in
 //! `integrations/neovim` and `integrations/kitty`.
@@ -39,7 +39,7 @@ pub const SPEC: SourceSpec = SourceSpec {
     expect: Expectation::continuous_days(2),
     purpose: "recall: files edited, commands run in the terminal and what they printed",
     parser: "session-socket",
-    parser_version: 8,
+    parser_version: 9,
     event_types: &[
         "editor.reported",
         "terminal.reported",
@@ -336,12 +336,11 @@ fn capture_connection(stream: UnixStream, writer: &Mutex<SpoolWriter>) -> std::i
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(error) => return Err(error),
         };
-        let body = line.strip_suffix(b"\n").unwrap_or(&line);
-        if !body.is_empty() {
+        if !line.is_empty() && line != b"\n" {
             let mut writer = writer
                 .lock()
                 .map_err(|e| std::io::Error::other(format!("spool lock poisoned: {e}")))?;
-            writer.append(Timestamp::now(), body)?;
+            writer.append(Timestamp::now(), &line)?;
             count += 1;
         }
         line.clear();
@@ -381,18 +380,18 @@ fn take_i64(m: &mut Map<String, Value>, k: &str) -> Option<i64> {
 }
 
 impl StatelessParser for SessionSocketParser {
-    type Record<'a> = Map<String, Value>;
+    type Record<'a> = live_stream::Captured;
     type Payload = Produced;
 
     fn parse(
         &self,
-        record: &Map<String, Value>,
+        record: &live_stream::Captured,
 
         _context: &sinex_source_core::RecordContext<'_>,
     ) -> Result<Vec<Produced>, RecordError> {
-        let (received_at, bytes) = live_stream::received(record).map_err(RecordError::new)?;
+        let received_at = record.received;
         let mut m: Map<String, Value> =
-            serde_json::from_slice(&bytes).record("not a JSON object")?;
+            serde_json::from_slice(&record.bytes).record("not a JSON object")?;
         let source = take_str(&mut m, "source").record("no `source`")?;
         let event = take_str(&mut m, "event").record("no `event`")?;
         let out = match source.as_str() {

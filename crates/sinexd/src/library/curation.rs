@@ -4,7 +4,7 @@
 //! and admitted only while the plan's reads still hold.
 use super::{Library, R, Receipt, Stored, VIA_API};
 use crate::Error;
-use crate::writer::{Priority, RequestStep, StepRequest};
+use crate::writer::{Priority, StepRequest};
 use serde_json::{Value, json};
 use sinex_library::curation::Snapshot;
 use sinex_library::plan::{self, Caller, Draft, Key, Outcome, PlanError, Planned};
@@ -25,19 +25,12 @@ const IMPORT_REQUEST_RECORDS: usize = 2000;
 const STALE_PLAN: &str = "the state this curation request was planned on changed";
 
 pub(super) fn unchanged_since(read: PlannedRead) -> crate::writer::Precondition {
-    let check = crate::writer::unchanged_since(read, None);
-    Arc::new(move |conn, batch| {
-        let result = check(conn, batch);
-        Box::pin(async move {
-            result.await.map_err(|error| match error {
-                // The writer checks all changes, including evidence outside the caller's grants.
-                crate::writer::WriteError::Stale(_) => {
-                    crate::writer::WriteError::Stale(STALE_PLAN.into())
-                }
-                other => other,
-            })
-        })
-    })
+    crate::writer::unchanged_since(
+        read,
+        crate::writer::ReadScope::All {
+            conflict: STALE_PLAN,
+        },
+    )
 }
 
 /// Request IDs name the records a request writes, so they are one namespace
@@ -179,12 +172,12 @@ impl Library<'_> {
             .collect();
         let written = plan::written(&planned.records);
         let receipt = Receipt {
-            request: StepRequest::Whole {
+            request: StepRequest::Whole(crate::writer::NewRequest {
                 caller: REQUESTS.into(),
                 id: planned.request.clone(),
                 actor: actor.to_owned(),
                 arguments: arguments(&planned.digest),
-            },
+            }),
             reply: json!({
                 "request": planned.request,
                 "writes": placed,
@@ -196,15 +189,15 @@ impl Library<'_> {
             // Nothing changes, and a retry must hear the same after others
             // have changed what this request found.
             crate::request_deadline::finish_read(conn).await?;
-            let reply = receipt.reply;
-            let step = RequestStep {
-                request: receipt.request,
-                index: 0,
-                response: Arc::new(move |_| Ok(reply.clone())),
-            };
             let admitted = self
                 .writer
-                .submit_request(Priority::Live, None, step, Arc::new(|| Ok(())), None)
+                .submit_request(
+                    Priority::Live,
+                    None,
+                    receipt.step(Value::Null),
+                    Arc::new(|| Ok(())),
+                    Some(unchanged_since(planned.planned_read)),
+                )
                 .await?;
             return admitted
                 .reply

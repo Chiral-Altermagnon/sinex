@@ -9,8 +9,7 @@ deadlines, SSE framing, the status figure format, budget fitting) belong to comm
 [`command-surface`](https://github.com/Sinity/polylogue-sinex-common/blob/master/crates/command-surface/README.md);
 the watch rule schema, evaluator and decision function to common
 [signals](https://github.com/Sinity/polylogue-sinex-common/blob/master/crates/signals/README.md).
-The commands and options of a build are in its generated help, tool schemas and
-`GET /v1/commands`; this page describes the design they implement.
+The generated help, tool schemas and `GET /v1/commands` describe each build.
 
 ## Principles
 
@@ -42,10 +41,20 @@ The commands and options of a build are in its generated help, tool schemas and
 - Handlers hold only the read pool. Every write goes to the one
   [admission function](admission.md) as a request material plus events.
 - `sinexd` serves a Unix socket (mode 0600) and a loopback HTTP listener
-  ([configuration](operations.md#configuration)) with one protocol: `POST /v1`, `GET
-  /v1/commands` and SSE for `follow`. `sinexd admin request` runs the same table
-  offline. Each request presents a read, agent or operator token; remote access goes
-  through a proxy the deployment configures.
+  ([configuration](operations.md#configuration)). Each operation has a declared
+  POST route, such as `/v1/rows` or `/v1/stage`. The two event streams use
+  `GET /v1/follow` and `GET /v1/backup/prepare`. The public `GET /v1/commands`
+  lists the declared routes, argument and answer schemas and access levels. Calling
+  an operation or opening a stream requires a read, agent or operator token.
+  A deployment proxy handles remote access.
+- Offline, `sinexd admin` runs the same operations as the operator. Supply command
+  words to print the result or `request --request JSON` to exchange whole envelopes.
+  Pass `--sources FILE` to use the daemon's derivation profiles and switches.
+  Offline commands and `admin catalog` check a supplied file against every built
+  derivation. Without it they use the same empty configuration as a daemon
+  started without a source file. The file, database, store and identity file
+  stay local to the process. A local stage
+  records absolute paths and waits for completion before the writer shuts down.
 - Requests are strict: unknown fields are refused, and a state change has no default
   scope. Health is its own route. The client names its protocol (a hash of the declared
   schemas) and build, and the daemon refuses another protocol before decoding. Only
@@ -183,7 +192,7 @@ on every matched row and is not a paging option. The selection resolves once, at
 first step's position; only `pick` narrows it. Steps run in order, and a failure stops
 the line keeping each completed result and its undo line. Writes over several rows
 require `--all`; a one-row act never chooses an arbitrary row. `read --follow` is last.
-A retry keeps the accepted selection, step identities and committed outcomes, so it
+A retry with the same request ID keeps the accepted selection, step identities and committed outcomes, so it
 neither selects newly matching rows nor repeats writes. Every state change prints its
 reversal and what cannot be reversed.
 
@@ -255,6 +264,17 @@ budget_tokens?, cursor?}`; `operation` defaults to `rows`:
 ```json
 {"operation":"rows","arguments":{"selection":"yesterday","steps":[{"verb":"recall"}]}}
 ```
+
+For `rows`, `lifecycle` and `library_curate`, send a unique `request_id` for each
+new decision and reuse it if the reply is lost. A repeated rows request reports
+`repeat: true` and returns committed steps even if the answer now differs.
+When HTTP or MCP callers omit the ID, a named save, a move of explicitly
+identified events or materials, and undo of a named operation use fresh IDs.
+A second identical save returns the existing reading. A moment note or a move
+selected by a query, key or record keeps its content identity, so a retry
+cannot add another note or select the next matching reading. To repeat such
+a decision on purpose, supply a new ID. See [curation](library.md#requests-and-authorship)
+for the corresponding library rules.
 
 An ordered `references` array can replace `selection`. Common declarations generate
 the tool list and validate arguments at dispatch. Answers keep the envelope, rows, read
@@ -330,12 +350,14 @@ through the reader role while the daemon is down.
 - `sources` is the one source status relation and `sources NAME` its detail view.
   Gaps, inputs and payload shapes are the query tables `gaps`, `inputs` and `shapes`
   ([tables](query.md#tables)). The `status coverage FIRST LAST` view compares recorded
-  gaps with observed coverage over inclusive logical days. Repeat `--source` to select
-  sources. The same `coverage` read is available through `sinex_read` and `/v1/coverage`.
+  gaps with observed coverage over inclusive logical days. By default it includes
+  sources with recorded events. Repeat `--source` to select specific sources,
+  including ones with no events. The same `coverage` read is available through `sinex_read` and `/v1/coverage`.
   The hourly coverage facet is the same as on a timed event query. It distinguishes
   quiet hours of a live source from unknown hours. The gap list separately compares
-  the requested days with the spans the source reports reading. Both use the same
-  recorded outages and read position.
+  the requested days with the spans the source reports reading. A missed deadline
+  marks the stalled part of a gap from the first overdue instant. Both views use
+  the same recorded outages and read position.
 - A historical `sources` query returns visible readings, gap records and coverage at
   its cut; current health is unknown there. A zero gap count only says no gap record is
   visible.

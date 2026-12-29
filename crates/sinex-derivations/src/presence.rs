@@ -31,9 +31,6 @@ impl Keyed for Presence {
     }
     fn inputs(&self, key: &Self::Key, env: &Env) -> Option<InputQuery> {
         let start = key.hour;
-        if env.time_settings.hour_start(start).ok()? != start {
-            return None;
-        }
         Some(InputQuery::window(
             Self::INPUTS,
             start,

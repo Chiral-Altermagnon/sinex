@@ -33,13 +33,17 @@ fn fingerprint(message: &StreamMessage) -> String {
 
 /// Call before opening the snapshot's database read. Publication follows
 /// commit, so the later read covers every event through this message.
-pub(super) async fn last(stream: &Stream) -> Result<Option<LastStreamMessage>> {
+pub(super) async fn last(
+    stream: &Stream,
+    subjects: &sinex_protocol::Subjects,
+) -> Result<Option<LastStreamMessage>> {
     let state = &stream.cached_info().state;
     if state.messages == 0 {
         return Ok(None);
     }
+    // A subject purge can leave the highest assigned sequence empty.
     let message = stream
-        .get_raw_message(state.last_sequence)
+        .get_last_raw_message_by_subject(&subjects.confirmed_all())
         .await
         .map_err(Error::nats)?;
     Ok(Some(LastStreamMessage {
@@ -66,15 +70,23 @@ async fn read(
     Ok(message)
 }
 
+/// Delivery from the first message, while the stream still holds it.
+pub(super) fn from_first(stream: &Stream) -> std::result::Result<u64, Refusal> {
+    if stream.cached_info().state.first_sequence > 1 {
+        return Err(Refusal::Changed);
+    }
+    Ok(1)
+}
+
 /// The first sequence to deliver after an applied snapshot.
 pub(super) async fn after_snapshot(
     stream: &Stream,
     last: &Option<LastStreamMessage>,
 ) -> std::result::Result<u64, Refusal> {
     match last {
-        // Starting at one skips nothing, even if an empty stream already has
-        // erased sequence numbers or gained messages after the snapshot read.
-        None => Ok(1),
+        // The snapshot found an empty stream; messages that came after it and
+        // have already left cannot be told from none.
+        None => from_first(stream),
         Some(last) => {
             read(stream, last.sequence, &last.fingerprint).await?;
             last.sequence.checked_add(1).ok_or(Refusal::Changed)

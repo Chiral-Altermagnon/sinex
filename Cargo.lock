@@ -4474,6 +4474,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sinex-protocol",
+ "sinex-query",
  "uuid",
 ]
 
@@ -4670,7 +4671,6 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "canonical-json",
- "clap",
  "command-surface",
  "devkit",
  "query-language",

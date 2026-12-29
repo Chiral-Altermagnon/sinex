@@ -194,14 +194,8 @@ pub(crate) struct Options {
     pub library_cache: PathBuf,
     pub database: String,
     pub store: PathBuf,
-    /// The NATS server, with the daemon's user in the URL when the server
-    /// requires one.
-    pub nats: String,
-    /// That user's password.
-    pub nats_password_file: Option<PathBuf>,
+    pub broker: crate::BrokerOptions,
     pub producer_grants: ingress::fetch::ProducerGrants,
-    /// Subject root: `sinex` unless several deployments share a server.
-    pub subject_root: String,
     pub host: String,
     pub api: ApiOptions,
     /// The sources configuration (`sources.json`) the binding runner reads.
@@ -265,12 +259,11 @@ async fn serve(
     stop: watch::Receiver<bool>,
     tasks: &mut Tasks,
 ) -> Result<()> {
-    let subjects = Subjects::new(o.subject_root.clone());
     crate::notify::phase(o.notify.as_ref(), "connecting to the broker");
     let tokens = api::Tokens::load(&o.api.tokens).map_err(|e| Error::file(&o.api.tokens, e))?;
-    let client = sinex_source_core::nats::connect(&o.nats, o.nats_password_file.as_deref())
-        .await
-        .map_err(Error::Nats)?;
+    let client = o.broker.connect().await?;
+    let confirmed_bytes = o.broker.confirmed_bytes();
+    let subjects = Subjects::new(o.broker.subject_root);
     let js = publisher::context(client.clone());
 
     let (commits_tx, commits) = watch::channel(0u64);
@@ -306,19 +299,13 @@ async fn serve(
     }
     // The configured derivations run in the runner, keyed and per-event
     // (screen text included).
-    let mut sources = match &o.sources {
-        Some(file) => binding_runner::Config::load(file)?,
-        None => binding_runner::Config::default(),
-    };
     // Fusion runs only the families with a written definition; an invalid
     // declaration refuses to start, naming the family and the reason.
     sinex_derivations::fusion::declaration::check().map_err(Error::bad_value)?;
-    let catalog = derivation_runner::Catalog::new(&sources.derivation_configuration())?;
+    let (mut sources, catalog) =
+        derivation_runner::Catalog::load(o.sources.as_deref(), derivation_runner::Catalog::new)?;
     let daemon_derivations = catalog.names();
     let built_names = catalog.built_names();
-    if o.sources.is_some() {
-        sources.validate_derivations(&built_names)?;
-    }
     sinex_sources::discovery::apply_exclusions(&mut sources.exclude);
     let exclusions = sources
         .exclude
@@ -363,7 +350,7 @@ async fn serve(
         eprintln!("sinexd: derivation {name} is turned off by the configuration");
     }
     let time_settings =
-        sinex_model::time_settings::TimeSettings::from_parts(o.api.zone.clone(), o.api.day_start);
+        sinex_model::time_settings::TimeSettings::from_parts(o.api.zone.clone(), o.api.day_start)?;
     // Admission marks the keys of every keyed derivation the build has,
     // running or not. A derivation turned off is paused: its marks wait, and
     // it computes them when it runs again.
@@ -422,7 +409,16 @@ async fn serve(
     let (c, s, sj) = (commits.clone(), stop.clone(), subjects.clone());
     let report_timings = o.report_timings;
     tasks.spawn_with_outcome("publisher", async move {
-        let in_flight = publisher::run(publisher_conn, js, sj, c, s, report_timings).await?;
+        let in_flight = publisher::run(
+            publisher_conn,
+            js,
+            sj,
+            confirmed_bytes,
+            c,
+            s,
+            report_timings,
+        )
+        .await?;
         Ok(if in_flight {
             StopOutcome::PublicationDeferred
         } else {

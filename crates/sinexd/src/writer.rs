@@ -3,7 +3,7 @@
 //! never starves live capture, and runs admission for each batch in its own
 //! transaction.
 //!
-//! Besides single batches it runs a replay sequence (archive what is re-read,
+//! Besides single batches it runs a replay range (archive what is re-read,
 //! admit the new readings; in compare mode, read the difference and roll
 //! back) in one transaction, and one batch of a lifecycle operation at a time
 //! (punching the extents of bytes a tombstone freed after commit), so live
@@ -16,7 +16,7 @@
 //! record refused on its own is found, then admits the rest with those failures
 //! and the cursor in a fresh transaction; a refusal with no record fails every
 //! record. A watch decision may commit a checkpoint alone or a report and its
-//! deliveries with it, still checking its observed position and revision.
+//! deliveries with it, still checking their inputs and the checkpoint revision.
 //! Lifecycle batches, owned-blob release, stage-only inventory and backup
 //! operations have their own transactions.
 use crate::{Error, Result};
@@ -25,7 +25,7 @@ use std::collections::BTreeMap;
 use serde_json::Value;
 use sinex_model::event_types::library::FileCopy;
 use sinex_model::{Batch, EventId, EventPayload, OperationId};
-use sinex_store::lifecycle::{self, Progress, Refusal, Step};
+use sinex_store::lifecycle::{self, Refusal, Step};
 use sinex_store::replay::{self, Diff};
 use sinex_store::{AdmissionContext, Blobs, DirtyKeys, Outcome};
 use sqlx::{Connection, PgConnection};
@@ -149,11 +149,10 @@ impl From<WriteError> for command_surface::Failure {
     }
 }
 
-/// One completely prepared replay sequence, applied in one transaction.
+/// One atomic range of a prepared replay, or a complete producer frame.
 pub(crate) struct ReplaySequence {
     pub operation: OperationId,
     pub actor: String,
-    pub scope: Value,
     /// The sequence's first material, journaled when the sequence commits.
     pub root: uuid::Uuid,
     pub mode: ReplayMode,
@@ -164,20 +163,17 @@ pub(crate) struct ReplaySequence {
 pub(crate) enum ReplayMode {
     Compare,
     Apply,
-    Producer(Box<crate::ingress::replay::CheckedReplay>),
+    Producer {
+        ingress: Box<crate::ingress::replay::CheckedReplay>,
+        scope: Value,
+    },
 }
 
 type Reply<T> = oneshot::Sender<Result<T, WriteError>>;
 
 enum WriterJob {
     Admit(Box<Admit>, Reply<Admitted>),
-    BeginRequest {
-        caller: String,
-        id: String,
-        actor: String,
-        arguments: Value,
-        reply: Reply<sinex_store::requests::Accepted>,
-    },
+    BeginRequest(NewRequest, Reply<sinex_store::requests::Accepted>),
     FinishRequest(OperationId, bool, Reply<()>),
     Replay(Box<ReplaySequence>, Reply<(Vec<Outcome>, Diff)>),
     Lifecycle {
@@ -236,19 +232,19 @@ pub(crate) struct StageCheckpoint {
 
 /// One batch for admission: what must hold for it to commit, and what
 /// commits beside it in its transaction.
-pub(crate) struct Admit {
+struct Admit {
     batch: Option<Arc<Batch>>,
     /// Run before and after admission (cancellation, unlock expiry).
-    pub check: AdmissionCheck,
-    pub precondition: Option<Precondition>,
+    check: AdmissionCheck,
+    precondition: Option<Precondition>,
     /// Content refused by admission becomes the source's recorded failures,
     /// so the source advances past it.
-    pub record_refusals: bool,
-    pub side_write: Option<SideWrite>,
+    record_refusals: bool,
+    side_write: Option<SideWrite>,
 }
 
 impl Admit {
-    pub(crate) fn plain(batch: Arc<Batch>) -> Self {
+    fn plain(batch: Arc<Batch>) -> Self {
         Self::new(Some(batch))
     }
 
@@ -264,7 +260,7 @@ impl Admit {
 }
 
 /// What a commit saves beside its batch, committed with it or not at all.
-pub(crate) enum SideWrite {
+enum SideWrite {
     /// A staged binding's accounting with admission's decisions for the batch.
     Stage(StageCheckpoint),
     /// A request step's answer; a retry of the step is answered from it.
@@ -283,6 +279,30 @@ pub(crate) struct RequestStep {
     pub response: ResponseBuilder,
 }
 
+/// The original request crosses the writer queue before acceptance.
+#[derive(Clone)]
+pub(crate) struct NewRequest {
+    pub caller: String,
+    pub id: String,
+    pub actor: String,
+    pub arguments: Value,
+}
+
+impl NewRequest {
+    async fn begin(
+        &self,
+        conn: &mut PgConnection,
+    ) -> sinex_store::Result<sinex_store::requests::Accepted> {
+        let request = sinex_store::requests::Request {
+            caller: &self.caller,
+            id: &self.id,
+            actor: &self.actor,
+            arguments: &self.arguments,
+        };
+        sinex_store::requests::begin(conn, &request).await
+    }
+}
+
 /// The request whose step this is.
 #[derive(Clone)]
 pub(crate) enum StepRequest {
@@ -290,36 +310,7 @@ pub(crate) enum StepRequest {
     Accepted(OperationId),
     /// Accepted and finished with this one step, so a refusal leaves no
     /// request behind and its ID stays free.
-    Whole {
-        caller: String,
-        id: String,
-        actor: String,
-        arguments: Value,
-    },
-}
-
-impl StepRequest {
-    async fn operation(&self, conn: &mut PgConnection) -> Result<OperationId, sinex_store::Error> {
-        match self {
-            Self::Accepted(operation) => Ok(*operation),
-            Self::Whole {
-                caller,
-                id,
-                actor,
-                arguments,
-            } => {
-                let request = sinex_store::requests::Request {
-                    caller,
-                    id,
-                    actor,
-                    arguments,
-                };
-                Ok(sinex_store::requests::begin(conn, &request)
-                    .await?
-                    .operation)
-            }
-        }
-    }
+    Whole(NewRequest),
 }
 
 pub(crate) struct Admitted {
@@ -364,45 +355,51 @@ struct Job {
     work: WriterJob,
 }
 
-/// Held while signal decisions are planned and committed.
-pub(crate) struct WatchTurn(tokio::sync::OwnedMutexGuard<()>);
-
 /// The longest the writer spends checking a planned read inside an
 /// admission transaction. A check that needs longer refuses the write as a
 /// conflict: the caller reads again from a recent position.
 pub(crate) const PLANNED_READ_CHECK: Duration = Duration::from_millis(250);
 
-/// The precondition of a write planned on `read`: nothing in its scopes
-/// changed after its position, counting only readings of `classes` when
-/// given (what the writing caller can read). A stale plan is a conflict the
-/// caller resolves by reading again. The check runs under
-/// [`PLANNED_READ_CHECK`], so the writer's transaction is held for at most
-/// that long whatever position a caller sends; callers that accept positions
-/// from outside check the older part on their own connection first.
+/// A check beyond the caller's grants must not expose the changed IDs.
+pub(crate) enum ReadScope {
+    Visible(Vec<String>),
+    All { conflict: &'static str },
+}
+
+/// Check a plan in the writer transaction. Outside callers check older
+/// changes before submission so a long gap cannot monopolize the writer.
 pub(crate) fn unchanged_since(
     read: sinex_model::planned_read::PlannedRead,
-    classes: Option<Vec<String>>,
+    scope: ReadScope,
 ) -> Precondition {
-    let read = Arc::new((read, classes));
+    let read = Arc::new((read, scope));
     Arc::new(move |conn, batch| {
         let read = read.clone();
         Box::pin(async move {
-            let (read, classes) = &*read;
+            let (read, scope) = &*read;
+            let classes = match scope {
+                ReadScope::Visible(classes) => Some(classes.as_slice()),
+                ReadScope::All { .. } => None,
+            };
+            let stale = |reason| match scope {
+                ReadScope::Visible(_) => WriteError::Stale(reason),
+                ReadScope::All { conflict } => WriteError::Stale((*conflict).into()),
+            };
             match sinex_store::payloads::changed_since_read_within(
                 conn,
                 read,
-                classes.as_deref(),
+                classes,
                 PLANNED_READ_CHECK,
             )
             .await?
             {
                 Some(changes) => {
                     if let Some(reason) = stale_reason(&changes, read.position) {
-                        return Err(WriteError::Stale(reason));
+                        return Err(stale(reason));
                     }
                 }
                 None => {
-                    return Err(WriteError::Stale(format!(
+                    return Err(stale(format!(
                         "the planned read could not be checked within {} ms",
                         PLANNED_READ_CHECK.as_millis()
                     )));
@@ -410,11 +407,12 @@ pub(crate) fn unchanged_since(
             }
             // A cited parent is part of what the write was planned on, in
             // its scopes or not.
+            let Some(batch) = batch else { return Ok(()) };
             match sinex_store::admission::parents_not_live(conn, batch)
                 .await?
                 .first()
             {
-                Some(parent) => Err(WriteError::Stale(format!(
+                Some(parent) => Err(stale(format!(
                     "derived parent {parent} was archived after the planned read"
                 ))),
                 None => Ok(()),
@@ -472,7 +470,6 @@ pub(crate) struct WriterHandle {
     pub class_recipient: Option<Arc<sinex_sealing::Recipient>>,
     source_publication: sinex_transport::backup::Publication,
     derivations: Arc<tokio::sync::Mutex<()>>,
-    signals: Arc<tokio::sync::Mutex<()>>,
     requests: Arc<
         tokio::sync::Mutex<
             std::collections::HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>,
@@ -488,13 +485,13 @@ pub(crate) struct WriterHandle {
 /// expiry); an error refuses the batch.
 pub(crate) type AdmissionCheck = Arc<dyn Fn() -> Result<()> + Send + Sync>;
 
-/// A check of the committed state a batch was planned against, run inside
-/// the admission transaction before the batch is admitted. A refusal names
+/// Check the state a write was planned against inside its transaction,
+/// including a checkpoint or reply with no event batch. A refusal names
 /// what changed; nothing commits and the caller plans again.
 pub(crate) type Precondition = Arc<
     dyn for<'c> Fn(
             &'c mut PgConnection,
-            &'c Batch,
+            Option<&'c Batch>,
         ) -> futures::future::BoxFuture<'c, std::result::Result<(), WriteError>>
         + Send
         + Sync,
@@ -508,10 +505,6 @@ impl WriterHandle {
     /// The dirty keys that wait for an operation this writer is running.
     pub(crate) fn held_keys(&self) -> &sinex_store::HeldKeys {
         &self.held_keys
-    }
-
-    pub(crate) async fn lock_watches(&self) -> WatchTurn {
-        WatchTurn(self.signals.clone().lock_owned().await)
     }
 
     /// Concurrent retries share preparation; the persisted receipt remains the
@@ -543,12 +536,14 @@ impl WriterHandle {
         actor: String,
         arguments: Value,
     ) -> Result<sinex_store::requests::Accepted, WriteError> {
-        self.ask(Priority::Live, |reply| WriterJob::BeginRequest {
+        let request = NewRequest {
             caller,
             id,
             actor,
             arguments,
-            reply,
+        };
+        self.ask(Priority::Live, |reply| {
+            WriterJob::BeginRequest(request, reply)
         })
         .await
     }
@@ -641,20 +636,17 @@ impl WriterHandle {
         .map(|admitted| admitted.outcome)
     }
 
-    /// Signal records and their checkpoint commit together, under the planning turn.
     pub(crate) async fn submit_signals(
         &self,
-        turn: &WatchTurn,
         batch: Option<Batch>,
-        checkpoint: sinex_store::signals::Commit,
+        checkpoint: Box<sinex_store::signals::Commit>,
         check: Option<AdmissionCheck>,
     ) -> Result<Outcome, WriteError> {
-        let _ = &turn.0;
         let mut admit = Admit::new(batch.map(Arc::new));
         if let Some(check) = check {
             admit.check = check;
         }
-        admit.side_write = Some(SideWrite::Signals(Box::new(checkpoint)));
+        admit.side_write = Some(SideWrite::Signals(checkpoint));
         self.admit(Priority::Live, admit)
             .await
             .map(|admitted| admitted.outcome)
@@ -672,16 +664,12 @@ impl WriterHandle {
     }
 
     /// Admit one batch with what it requires and what commits beside it.
-    pub(crate) async fn admit(
-        &self,
-        priority: Priority,
-        admit: Admit,
-    ) -> Result<Admitted, WriteError> {
+    async fn admit(&self, priority: Priority, admit: Admit) -> Result<Admitted, WriteError> {
         self.ask(priority, |reply| WriterJob::Admit(Box::new(admit), reply))
             .await
     }
 
-    /// Replay one sequence in one transaction; comparisons keep no changes.
+    /// Replay one range in one transaction; comparisons keep no changes.
     pub(crate) async fn replay(
         &self,
         mut sequence: ReplaySequence,
@@ -789,19 +777,13 @@ impl WriterHandle {
         roots: lifecycle::Roots,
         grants: Option<&str>,
     ) -> Result<LifecycleStep, WriteError> {
-        let priority = if matches!(
-            operation.scope,
-            sinex_model::lifecycle::Scope::MaterialOnly { .. }
-        ) {
-            Priority::Bulk
-        } else {
-            Priority::Derived
-        };
-        self.ask(priority, |reply| WriterJob::Lifecycle {
-            operation: Box::new(operation.clone()),
-            roots,
-            grants: grants.map(str::to_owned),
-            reply,
+        self.ask(lifecycle_priority(operation), |reply| {
+            WriterJob::Lifecycle {
+                operation: Box::new(operation.clone()),
+                roots,
+                grants: grants.map(str::to_owned),
+                reply,
+            }
         })
         .await
     }
@@ -836,18 +818,11 @@ impl WriterHandle {
         &self,
         operation: &lifecycle::Operation,
     ) -> Result<(), WriteError> {
-        let priority = if matches!(
-            operation.scope,
-            sinex_model::lifecycle::Scope::MaterialOnly { .. }
-        ) {
-            Priority::Bulk
-        } else {
-            Priority::Derived
-        };
-        let id = operation.id;
-        self.ask(priority, |reply| WriterJob::LifecycleRelease {
-            operation: id,
-            reply,
+        self.ask(lifecycle_priority(operation), |reply| {
+            WriterJob::LifecycleRelease {
+                operation: operation.id,
+                reply,
+            }
         })
         .await
     }
@@ -869,7 +844,7 @@ impl WriterHandle {
             return Err(WriteError::Stopped);
         };
         let work = make(reply);
-        let deadline = if matches!(&work, WriterJob::BeginRequest { .. }) {
+        let deadline = if matches!(&work, WriterJob::BeginRequest(..)) {
             crate::request_deadline::check_read()
         } else {
             crate::request_deadline::admit()
@@ -916,7 +891,6 @@ pub(crate) fn channels() -> (WriterHandle, Queues) {
             class_recipient: None,
             source_publication: Default::default(),
             derivations: Arc::new(tokio::sync::Mutex::new(())),
-            signals: Arc::new(tokio::sync::Mutex::new(())),
             requests: Default::default(),
             live,
             derived,
@@ -985,11 +959,11 @@ pub(crate) async fn run_notifying(
     let store = store.as_ref();
     let mut released_punches = false;
     loop {
-        let job = tokio::select! {
+        let (job, live) = tokio::select! {
             biased;
-            Some(job) = queues.live.recv() => job,
-            Some(job) = queues.derived.recv() => job,
-            Some(job) = queues.bulk.recv() => job,
+            Some(job) = queues.live.recv() => (job, true),
+            Some(job) = queues.derived.recv() => (job, false),
+            Some(job) = queues.bulk.recv() => (job, false),
             else => return Ok(()),
         };
         // A release leaves deferred extent punching to do. The next writer group
@@ -1000,7 +974,6 @@ pub(crate) async fn run_notifying(
             }
             released_punches = false;
         }
-        let queue_time = job.queued_at.elapsed();
         let service_started = std::time::Instant::now();
         macro_rules! answer {
             ($reply:expr, $result:expr) => {{
@@ -1041,25 +1014,10 @@ pub(crate) async fn run_notifying(
                 .await;
                 answer!(reply, result);
             }
-            WriterJob::BeginRequest {
-                caller,
-                id,
-                actor,
-                arguments,
-                reply,
-            } => {
+            WriterJob::BeginRequest(request, reply) => {
                 let result: Result<_, WriteError> = async {
                     let mut tx = connection.begin().await?;
-                    let accepted = sinex_store::requests::begin(
-                        tx.connection(),
-                        &sinex_store::requests::Request {
-                            caller: &caller,
-                            id: &id,
-                            actor: &actor,
-                            arguments: &arguments,
-                        },
-                    )
-                    .await?;
+                    let accepted = request.begin(tx.connection()).await?;
                     tx.commit().await?;
                     Ok(accepted)
                 }
@@ -1067,13 +1025,13 @@ pub(crate) async fn run_notifying(
                 answer!(reply, result);
             }
             WriterJob::Admit(admit, reply) => {
-                let events = admit.batch.as_deref().map(Batch::event_count);
                 let result = admit_batch(&mut connection, &admit, keys.as_ref(), store).await;
                 let result = result.map(|mut admitted| {
                     batch_timings(
                         &mut admitted.outcome,
-                        events.filter(|_| queues.report_timings),
-                        queue_time,
+                        admit.batch.as_deref().filter(|_| queues.report_timings),
+                        live,
+                        service_started.duration_since(job.queued_at),
                         service_started.elapsed(),
                     );
                     admitted
@@ -1095,9 +1053,7 @@ pub(crate) async fn run_notifying(
             } => {
                 answer!(
                     reply,
-                    record_replay(&mut connection, operation, &actor, &scope, &refusals)
-                        .await
-                        .map(drop)
+                    record_replay(&mut connection, operation, &actor, &scope, &refusals).await
                 );
             }
             WriterJob::Lifecycle {
@@ -1126,9 +1082,7 @@ pub(crate) async fn run_notifying(
             } => {
                 answer!(
                     reply,
-                    lifecycle_end(&mut connection, operation, &refusals)
-                        .await
-                        .map(drop)
+                    lifecycle_end(&mut connection, operation, &refusals).await
                 );
             }
             WriterJob::LifecycleRelease { operation, reply } => {
@@ -1195,7 +1149,7 @@ pub(crate) async fn run_notifying(
                 answer!(reply, result);
             }
             WriterJob::Stage(write, reply) => {
-                answer!(reply, stage_write(&mut connection, write).await.map(drop));
+                answer!(reply, stage_write(&mut connection, write).await);
             }
         }
     }
@@ -1227,17 +1181,30 @@ async fn answer<R>(
     }
 }
 
-/// Record the queue and service times in the outcome; with `reported`, the
-/// batch's event count, also print the outcome as one JSON line.
+/// Queue and service partition the wait from submission through commit.
+/// Only compute reporting fields when the daemon was asked for timings.
 fn batch_timings(
     outcome: &mut Outcome,
-    reported: Option<usize>,
+    reported: Option<&Batch>,
+    live: bool,
     queue: Duration,
     service: Duration,
 ) {
     outcome.timings.insert("queue", queue);
     outcome.timings.insert("service", service);
-    if let Some(events) = reported {
+    if let Some(batch) = reported {
+        use sinex_model::BatchKind;
+        // The live queue also serves API requests and control frames.
+        let live_capture = live
+            && match &batch.kind {
+                BatchKind::Source(_) => true,
+                BatchKind::Ingress(frame) => {
+                    frame.built_in_source.is_some()
+                        && frame.refusal.is_none()
+                        && frame.replace.is_none()
+                }
+                _ => false,
+            };
         let timings: std::collections::BTreeMap<_, _> = outcome
             .timings
             .iter()
@@ -1246,7 +1213,8 @@ fn batch_timings(
         eprintln!(
             "{}",
             serde_json::json!({"admission_batch": {
-                "events": events, "admitted": outcome.admitted,
+                "live_capture": live_capture,
+                "events": batch.event_count(), "admitted": outcome.admitted,
                 "repeats": outcome.repeats, "replaced": outcome.replaced,
                 "older": outcome.older, "superseded": outcome.superseded,
                 "failures": outcome.failures, "timings_ms": timings
@@ -1263,6 +1231,48 @@ async fn admit_batch(
     store: Option<&Blobs>,
 ) -> Result<Admitted, WriteError> {
     let batch = admit.batch.as_deref();
+    let error = match admit_attempt(connection, admit, batch, keys, store).await? {
+        Attempt::Committed(done) => return Ok(done),
+        Attempt::Refused(error) => error,
+    };
+    let Some(batch) = batch.filter(|batch| admit.record_refusals && refusable_source(batch)) else {
+        return Err(error.into());
+    };
+    let reason = recordable_refusal(error)?;
+    // Charge records refused on their own first. If the remaining records
+    // still conflict as a group, charge the original refusal to the batch.
+    if let Some(records) = refused_records(connection, batch, keys).await?
+        && !records.is_empty()
+    {
+        let partial = refused_source(batch, &records);
+        match admit_attempt(connection, admit, Some(&partial), keys, store).await? {
+            Attempt::Committed(done) => return Ok(done),
+            Attempt::Refused(error) => {
+                recordable_refusal(error)?;
+            }
+        }
+    }
+    let failed = refused_source(batch, &whole_batch(batch, &reason));
+    match admit_attempt(connection, admit, Some(&failed), keys, store).await? {
+        Attempt::Committed(done) => Ok(done),
+        Attempt::Refused(error) => Err(error.into()),
+    }
+}
+
+/// Only admission can refuse source content. A failed precondition, side
+/// write or final check aborts the job, even if it reports invalid data.
+enum Attempt {
+    Committed(Admitted),
+    Refused(sinex_store::Error),
+}
+
+async fn admit_attempt(
+    connection: &mut AdmissionContext,
+    admit: &Admit,
+    batch: Option<&Batch>,
+    keys: &dyn DirtyKeys,
+    store: Option<&Blobs>,
+) -> Result<Attempt, WriteError> {
     let check = &*admit.check;
     let unavailable = |e: &dyn std::fmt::Display| WriteError::Unavailable(e.to_string());
     let checks_started = std::time::Instant::now();
@@ -1292,7 +1302,11 @@ async fn admit_batch(
     let begin_time = begin_started.elapsed();
     let request = match &admit.side_write {
         Some(SideWrite::Request(step)) => {
-            Some((step.request.operation(tx.connection()).await?, step.index))
+            let operation = match &step.request {
+                StepRequest::Accepted(operation) => *operation,
+                StepRequest::Whole(request) => request.begin(tx.connection()).await?.operation,
+            };
+            Some((operation, step.index))
         }
         _ => None,
     };
@@ -1303,114 +1317,67 @@ async fn admit_batch(
         let recorded: sinex_store::requests::CommittedStep = serde_json::from_value(recorded)
             .map_err(|error| WriteError::Internal(format!("committed request outcome: {error}")))?;
         tx.rollback().await?;
-        return Ok(Admitted {
+        return Ok(Attempt::Committed(Admitted {
             outcome: recorded.outcome(),
             reply: Some(recorded.reply),
-        });
+        }));
     }
-    if let Some(batch) = batch
-        && let Some(precondition) = &admit.precondition
+    if let Some(precondition) = &admit.precondition
         && let Err(refusal) = precondition(tx.connection(), batch).await
     {
         tx.rollback().await?;
         return Err(refusal);
     }
-    if let Some(SideWrite::Signals(commit)) = &admit.side_write
-        && let Some(expected) = commit.observed_seq
-        && sinex_store::query::current_seq(&mut tx).await? != expected
-    {
-        tx.rollback().await?;
-        return Err(WriteError::Stale(
-            "signal evaluation input snapshot changed".into(),
-        ));
-    }
-    let admitted = match batch {
-        Some(batch) => tx.admit(batch, keys).await,
-        None => Ok(Outcome::default()),
+    let mut outcome = match batch {
+        None => Outcome::default(),
+        Some(batch) => match tx.admit(batch, keys).await {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                tx.rollback().await?;
+                return Ok(Attempt::Refused(error));
+            }
+        },
     };
-    match admitted {
-        Ok(mut outcome) => {
-            let reply = save_side_write(
-                &mut tx,
-                batch,
-                admit.side_write.as_ref(),
-                request,
-                &mut outcome,
-                keys,
-            )
-            .await;
-            let reply = match reply.and_then(|reply| {
-                check().map_err(|error| WriteError::Refused(error.to_string()))?;
-                Ok(reply)
-            }) {
-                Ok(reply) => reply,
-                Err(error) => {
-                    tx.rollback().await?;
-                    return Err(error);
-                }
-            };
-            let started = std::time::Instant::now();
-            tx.commit().await?;
-            outcome.timings.insert("commit", started.elapsed());
-            outcome.timings.insert("checks", checks_time);
-            outcome.timings.insert("begin", begin_time);
-            Ok(Admitted { outcome, reply })
-        }
+    let saved = async {
+        let reply = save_side_write(
+            &mut tx,
+            batch,
+            admit.side_write.as_ref(),
+            request,
+            &mut outcome,
+            keys,
+        )
+        .await?;
+        check().map_err(|error| WriteError::Refused(error.to_string()))?;
+        Ok(reply)
+    }
+    .await;
+    let reply = match saved {
+        Ok(reply) => reply,
         Err(error) => {
             tx.rollback().await?;
-            // Neither a missing seal nor a bad citation gives us the
-            // evidence needed to advance this source cursor.
-            let may_record = admit.record_refusals
-                && !matches!(
-                    error,
-                    sinex_store::Error::Unsealed(_) | sinex_store::Error::InvalidCitation(_)
-                );
-            let error = WriteError::from(error);
-            if may_record
-                && let Some(reason) = error.content_refusal()
-                && let Some(batch) = batch
-                && refusable_source(batch)
-            {
-                // Charge only the records that are refused on their own; the
-                // rest of the batch is admitted with the source's progress.
-                let refused = refused_records(connection, batch, keys).await?;
-                let attempts = [
-                    refused.map(|refused| refused_source(batch, &refused)),
-                    Some(refused_source(batch, &whole_batch(batch, &reason))),
-                ];
-                let mut last = error;
-                for failed in attempts.into_iter().flatten() {
-                    check().map_err(|error| WriteError::Refused(error.to_string()))?;
-                    let mut tx = connection.begin().await?;
-                    let mut outcome = match tx.admit(&failed, keys).await {
-                        Ok(outcome) => outcome,
-                        Err(error) => {
-                            tx.rollback().await?;
-                            last = WriteError::from(error);
-                            if last.content_refusal().is_some() {
-                                continue;
-                            }
-                            return Err(last);
-                        }
-                    };
-                    let reply = save_side_write(
-                        &mut tx,
-                        Some(&failed),
-                        admit.side_write.as_ref(),
-                        request,
-                        &mut outcome,
-                        keys,
-                    )
-                    .await?;
-                    check().map_err(|error| WriteError::Refused(error.to_string()))?;
-                    tx.commit().await?;
-                    return Ok(Admitted { outcome, reply });
-                }
-                return Err(last);
-            }
-            Err(error)
+            return Err(error);
         }
+    };
+    let started = Instant::now();
+    tx.commit().await?;
+    outcome.timings.insert("commit", started.elapsed());
+    outcome.timings.insert("checks", checks_time);
+    outcome.timings.insert("begin", begin_time);
+    Ok(Attempt::Committed(Admitted { outcome, reply }))
+}
+
+/// A missing seal or invalid citation gives no evidence that could
+/// justify advancing the source cursor, even when isolating a single row.
+fn recordable_refusal(error: sinex_store::Error) -> Result<String, WriteError> {
+    if matches!(
+        error,
+        sinex_store::Error::Unsealed(_) | sinex_store::Error::InvalidCitation(_)
+    ) {
+        return Err(error.into());
     }
+    let error = WriteError::from(error);
+    error.content_refusal().ok_or(error)
 }
 
 /// Side writes use the actual admission outcome and share its transaction.
@@ -1439,7 +1406,7 @@ async fn save_side_write(
             let recorded = serde_json::to_value(recorded)
                 .map_err(|error| WriteError::Internal(error.to_string()))?;
             sinex_store::requests::save_step(tx.connection(), operation, index, &recorded).await?;
-            if matches!(step.request, StepRequest::Whole { .. }) {
+            if matches!(step.request, StepRequest::Whole(_)) {
                 sinex_store::requests::finish(tx.connection(), operation, false).await?;
             }
             return Ok(Some(reply));
@@ -1458,23 +1425,30 @@ async fn save_signal_commit(
     outcome: &mut Outcome,
 ) -> Result<(), WriteError> {
     if let Some(handed) = &commit.deliveries {
+        let position = commit.checkpoint.observed_seq;
+        if handed
+            .inputs
+            .changed(tx.connection(), position, &commit.host)
+            .await?
+        {
+            return Err(WriteError::Stale("watch changed before delivery".into()));
+        }
         for (event, read) in &handed.events {
             let delivery = Batch {
                 run: handed.run,
                 kind: sinex_model::BatchKind::Derived {
                     derivation: crate::signals::DELIVERIES.into(),
-                    scope: sinex_store::DerivedScope::Keys {
-                        position: commit.observed_seq.unwrap_or(0),
-                        keys: vec![sinex_store::ComputedKey {
+                    scope: sinex_model::batch::DerivedScope::Keys {
+                        position,
+                        keys: vec![sinex_model::batch::ComputedKey {
                             key: event.payload["delivery_id"].clone(),
-                            dirty_seq: commit.observed_seq.unwrap_or(0),
+                            dirty_seq: position,
                             wait: None,
                             reads: Vec::new(),
                         }],
                         read: *read,
                         replaces_at_most: None,
-                    }
-                    .to_value(),
+                    },
                 },
                 records: vec![sinex_model::RecordOutcome::Events {
                     location: None,
@@ -1491,11 +1465,13 @@ async fn save_signal_commit(
             *outcome += admitted;
         }
     }
-    let mut state = commit.checkpoint.clone();
-    if commit.observed_seq.is_some() {
-        state.observed_seq = sinex_store::query::current_seq(tx).await?;
-    }
-    sinex_store::signals::save(tx, &commit.host, commit.expected_revision, &state).await?;
+    sinex_store::signals::save(
+        tx,
+        &commit.host,
+        commit.expected_revision,
+        &commit.checkpoint,
+    )
+    .await?;
     Ok(())
 }
 
@@ -1607,13 +1583,7 @@ async fn trial(
     tx.rollback().await?;
     match admitted {
         Ok(_) => Ok(None),
-        Err(error) => {
-            let error = WriteError::from(error);
-            match error.content_refusal() {
-                Some(reason) => Ok(Some(reason)),
-                None => Err(error),
-            }
-        }
+        Err(error) => recordable_refusal(error).map(Some),
     }
 }
 
@@ -1686,9 +1656,10 @@ async fn replay_sequence(
     sequence: &mut ReplaySequence,
     keys: &dyn DirtyKeys,
 ) -> Result<(Vec<Outcome>, Diff), WriteError> {
+    let started = Instant::now();
     let refuse = |e: &dyn std::fmt::Display| WriteError::Refused(e.to_string());
     (sequence.check)().map_err(|e| refuse(&e))?;
-    if let ReplayMode::Producer(ingress) = &sequence.mode {
+    if let ReplayMode::Producer { ingress, scope } = &sequence.mode {
         let mut scope_tx = connection.begin().await?;
         if let Some(recorded) = crate::ingress::replay::recorded(&mut scope_tx, ingress)
             .await
@@ -1702,17 +1673,11 @@ async fn replay_sequence(
             .map_err(crate::ingress::Check::write_error)?;
         // A refused replacement keeps its authorised scope, so another parse
         // cannot reuse that operation. Event changes still commit together.
-        replay::begin(
-            &mut scope_tx,
-            sequence.operation,
-            &sequence.actor,
-            &sequence.scope,
-        )
-        .await?;
+        replay::begin(&mut scope_tx, sequence.operation, &sequence.actor, scope).await?;
         scope_tx.commit().await?;
     }
     let mut tx = connection.begin().await?;
-    if let ReplayMode::Producer(ingress) = &sequence.mode {
+    if let ReplayMode::Producer { ingress, .. } = &sequence.mode {
         if let Some(recorded) = crate::ingress::replay::recorded(&mut tx, ingress)
             .await
             .map_err(crate::ingress::Check::write_error)?
@@ -1724,23 +1689,42 @@ async fn replay_sequence(
             .await
             .map_err(crate::ingress::Check::write_error)?;
     }
-    let ack_number = if matches!(sequence.mode, ReplayMode::Producer(_)) {
+    let ack_number = if matches!(sequence.mode, ReplayMode::Producer { .. }) {
         Some(sinex_store::commit_log::reserve_frame_number(&mut tx).await?)
     } else {
         None
     };
-    replay::begin(
-        &mut tx,
-        sequence.operation,
-        &sequence.actor,
-        &sequence.scope,
-    )
-    .await?;
+    if matches!(sequence.mode, ReplayMode::Compare) {
+        // The archive references an operation, but a preview never commits
+        // it. Its temporary row needs no selection or parser metadata.
+        replay::begin(
+            &mut tx,
+            sequence.operation,
+            &sequence.actor,
+            &serde_json::json!({}),
+        )
+        .await?;
+    }
     if matches!(sequence.mode, ReplayMode::Apply)
-        && !replay::claim_sequence(&mut tx, sequence.operation, sequence.root).await?
+        && !replay::advance(
+            &mut tx,
+            sequence.operation,
+            &sequence.actor,
+            sequence.root,
+            sequence.batches.range(),
+        )
+        .await?
     {
-        // Another run of this operation replaced the sequence after this run
-        // read its progress; replacing again would archive that run's readings.
+        // A concurrent continuation moved the boundary. Never advance past
+        // a range it did not commit, or archive its new readings again.
+        if replay::next_record(&mut tx, sequence.operation, sequence.root)
+            .await?
+            .is_some()
+        {
+            return Err(WriteError::Stale(
+                "another continuation advanced replay".into(),
+            ));
+        }
         tx.rollback().await?;
         return Ok((Vec::new(), Diff::default()));
     }
@@ -1759,7 +1743,7 @@ async fn replay_sequence(
         };
         outcomes.push(outcome);
     }
-    let diff = if matches!(sequence.mode, ReplayMode::Producer(_)) {
+    let diff = if matches!(sequence.mode, ReplayMode::Producer { .. }) {
         Diff::default()
     } else {
         let admitted: Vec<uuid::Uuid> = outcomes
@@ -1768,7 +1752,7 @@ async fn replay_sequence(
             .collect();
         replay::diff(&mut tx, sequence.operation, archived_after, &admitted).await?
     };
-    if let ReplayMode::Producer(ingress) = &sequence.mode {
+    if let ReplayMode::Producer { ingress, .. } = &sequence.mode {
         crate::ingress::replay::finish(
             &mut tx,
             ingress,
@@ -1787,6 +1771,18 @@ async fn replay_sequence(
         }
         tx.commit().await?;
     }
+    let held = started.elapsed();
+    if let Some(first) = outcomes.first_mut() {
+        first.timings.insert("replay_transaction", held);
+    }
+    if held > BULK_HOLD {
+        eprintln!(
+            "sinexd: replay {} held the writer for {held:?} ({} source bytes, {} batches)",
+            sequence.operation,
+            sequence.batches.bytes(),
+            outcomes.len().saturating_sub(1)
+        );
+    }
     Ok((outcomes, diff))
 }
 
@@ -1796,12 +1792,12 @@ async fn record_replay(
     actor: &str,
     scope: &Value,
     refusals: &[Value],
-) -> Result<Outcome, WriteError> {
+) -> Result<(), WriteError> {
     let mut tx = connection.begin().await?;
     replay::begin(&mut tx, operation, actor, scope).await?;
     replay::record_refusals(&mut tx, operation, refusals).await?;
     tx.commit().await?;
-    Ok(Outcome::default())
+    Ok(())
 }
 
 /// Save a staged binding's accounting, with admission's decisions for the
@@ -1831,7 +1827,7 @@ async fn save_stage(
 async fn stage_write(
     connection: &mut AdmissionContext,
     write: StageWrite,
-) -> Result<Outcome, WriteError> {
+) -> Result<(), WriteError> {
     use sinex_store::stages;
     let mut tx = connection.begin().await?;
     let written = match &write {
@@ -1880,7 +1876,7 @@ async fn stage_write(
             return Err(WriteError::from(error));
         }
     }
-    Ok(Outcome::default())
+    Ok(())
 }
 
 /// Bytes a reading owns, released because an outside copy holds the same
@@ -1948,6 +1944,13 @@ async fn release_owned_blob(
     })
 }
 
+fn lifecycle_priority(operation: &lifecycle::Operation) -> Priority {
+    match operation.scope {
+        sinex_model::lifecycle::Scope::MaterialOnly { .. } => Priority::Bulk,
+        _ => Priority::Derived,
+    }
+}
+
 async fn lifecycle_step(
     connection: &mut AdmissionContext,
     operation: &lifecycle::Operation,
@@ -1958,49 +1961,39 @@ async fn lifecycle_step(
 ) -> Result<LifecycleStep, WriteError> {
     let started = Instant::now();
     let mut tx = connection.begin().await?;
-    let mut progress = Progress::default();
     // A cancelled caller can leave its already-queued batch to commit. The
     // next attempt must observe that commit here, after reaching the writer.
-    if let Some((saved, done)) = lifecycle::saved_progress(tx.connection(), operation.id).await? {
-        progress = saved;
-        if done {
-            tx.rollback().await?;
-            return Ok(LifecycleStep {
-                step: Step::Moved {
-                    progress,
-                    counts: Default::default(),
-                    done: true,
-                    remove: Vec::new(),
-                },
-                held: started.elapsed(),
-            });
-        }
-    }
+    let (progress, done) = lifecycle::saved_progress(tx.connection(), operation.id)
+        .await?
+        .unwrap_or_default();
+    let mut skip = done;
     // Trim only a valid same-operation stream; malformed batches still reach
     // the lifecycle's existing validation and refusal.
-    if let lifecycle::Roots::Source {
-        operation: source_operation,
-        ids,
-        complete,
-    } = &mut roots
+    if !done
+        && let lifecycle::Roots::Source {
+            operation: source_operation,
+            ids,
+            complete,
+        } = &mut roots
         && *source_operation == operation.id
         && operation.scope.streamed_source()
         && operation.act != sinex_model::lifecycle::Act::Undo
         && ids.windows(2).all(|pair| pair[0] < pair[1])
     {
         ids.retain(|id| progress.after.is_none_or(|after| *id > after));
-        if ids.is_empty() && !*complete {
-            tx.rollback().await?;
-            return Ok(LifecycleStep {
-                step: Step::Moved {
-                    progress,
-                    counts: Default::default(),
-                    done: false,
-                    remove: Vec::new(),
-                },
-                held: started.elapsed(),
-            });
-        }
+        skip = ids.is_empty() && !*complete;
+    }
+    if skip {
+        tx.rollback().await?;
+        return Ok(LifecycleStep {
+            step: Step::Moved {
+                progress,
+                counts: Default::default(),
+                done,
+                remove: Vec::new(),
+            },
+            held: started.elapsed(),
+        });
     }
     let material_only = matches!(
         operation.scope,
@@ -2060,7 +2053,7 @@ async fn lifecycle_end(
     connection: &mut AdmissionContext,
     operation: OperationId,
     refusals: &[Refusal],
-) -> Result<Outcome, WriteError> {
+) -> Result<(), WriteError> {
     let mut tx = connection.begin().await?;
     tx.end_operation(
         operation,
@@ -2069,7 +2062,7 @@ async fn lifecycle_end(
     )
     .await?;
     tx.commit().await?;
-    Ok(Outcome::default())
+    Ok(())
 }
 
 #[cfg(test)]

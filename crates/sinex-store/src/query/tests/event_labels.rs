@@ -1,6 +1,6 @@
 use super::*;
 use serde_json::Value;
-use sinex_model::event_types::CommandImported;
+use sinex_model::event_types::{CommandImported, telemetry::SinexTelemetry};
 
 /// A zsh command stated at `secs`.
 fn stated(command: &str, secs: i64) -> Event {
@@ -127,18 +127,9 @@ async fn events_name_their_producer_version(db: devkit::pg::TestDatabase) {
     assert_eq!(a.total, 1);
 }
 
-#[devkit::test]
-async fn telemetry_payloads_use_the_callers_class_grants(db: devkit::pg::TestDatabase) {
-    let mut conn = crate::AdmissionContext::connect(&db.url(None))
-        .await
-        .unwrap();
-    let event = Event::build(
-        &sinex_model::event_types::telemetry::SinexTelemetry {
-            component: "source".into(),
-            name: "example".into(),
-            sampled_at: Timestamp::now(),
-            measures: [("events".into(), 3.0)].into(),
-        },
+fn telemetry_event(sample: SinexTelemetry, class: Class) -> Event {
+    Event::build(
+        &sample,
         "sinex.telemetry",
         Origin::Record {
             location: RecordLocation {
@@ -148,10 +139,105 @@ async fn telemetry_payloads_use_the_callers_class_grants(db: devkit::pg::TestDat
             output_index: 0,
         },
         ReadingOrder(0),
-        [0; 32],
-        Class::Guarded,
+        *blake3::hash(&serde_json::to_vec(&sample).unwrap()).as_bytes(),
+        class,
     )
-    .unwrap();
+    .unwrap()
+}
+
+fn telemetry_batch(events: Vec<Event>) -> Batch {
+    Batch {
+        run: RunId::new(),
+        kind: BatchKind::Api {
+            actor: "test".into(),
+        },
+        records: vec![RecordOutcome::Events {
+            location: None,
+            events,
+        }],
+        archive: vec![],
+    }
+}
+
+#[devkit::test]
+async fn telemetry_uses_work_totals_for_the_cost_per_key(db: devkit::pg::TestDatabase) {
+    let mut conn = crate::AdmissionContext::connect(&db.url(None))
+        .await
+        .unwrap();
+    let sample = |minute: i64, measures| {
+        telemetry_event(
+            SinexTelemetry {
+                component: "derivation".into(),
+                name: "state.intervals".into(),
+                sampled_at: Timestamp::from_unix_secs(BASE + 60 * minute).unwrap(),
+                measures,
+            },
+            Class::Open,
+        )
+    };
+    let work = |keys: f64, read, compute| {
+        [
+            ("keys_computed".into(), keys),
+            ("read_s".into(), read),
+            ("compute_s".into(), compute),
+            ("write_s".into(), keys / 8.),
+            ("inputs_read".into(), keys * 3.),
+            ("outputs_written".into(), keys * 2.),
+        ]
+        .into()
+    };
+    let batch = telemetry_batch(vec![
+        sample(0, work(1., 0.5, 0.25)),
+        sample(1, work(3., 0.5, 1.75)),
+        sample(2, work(0., 0., 0.)),
+        sample(3, Default::default()),
+        sample(-1440, work(100., 500., 600.)),
+    ]);
+    let mut tx = conn.begin().await.unwrap();
+    assert_eq!(
+        tx.admit_fixture(&batch, &NoDerivations)
+            .await
+            .unwrap()
+            .admitted,
+        5
+    );
+    tx.commit().await.unwrap();
+    let answer = ask(
+        &mut conn,
+        "telemetry where component = derivation AND name = state.intervals AND since:24h \
+         | agg count as samples, count(keys_computed) as measured, sum(keys_computed) as keys, \
+           sum(read_s) as reading, sum(compute_s) as computing, sum(write_s) as writing, \
+           sum(inputs_read) as inputs, sum(outputs_written) as outputs \
+         | fields samples, measured, keys, inputs, outputs, reading / keys as read_per_key, \
+           computing / keys as compute_per_key, writing / keys as write_per_key",
+    )
+    .await;
+    assert_eq!(answer.rows.len(), 1);
+    let row = &answer.rows[0];
+    assert_eq!(row["samples"], 4);
+    assert_eq!(row["measured"], 3);
+    assert_eq!(row["keys"].as_f64(), Some(4.));
+    assert_eq!(row["inputs"].as_f64(), Some(12.));
+    assert_eq!(row["outputs"].as_f64(), Some(8.));
+    assert_eq!(row["read_per_key"].as_f64(), Some(0.25));
+    assert_eq!(row["compute_per_key"].as_f64(), Some(0.5));
+    assert_eq!(row["write_per_key"].as_f64(), Some(0.125));
+}
+
+#[devkit::test]
+async fn telemetry_payloads_use_the_callers_class_grants(db: devkit::pg::TestDatabase) {
+    let mut conn = crate::AdmissionContext::connect(&db.url(None))
+        .await
+        .unwrap();
+    let event = telemetry_event(
+        SinexTelemetry {
+            component: "derivation".into(),
+            name: "example".into(),
+            sampled_at: Timestamp::now(),
+            measures: [("keys_computed".into(), 3.0)].into(),
+        },
+        Class::Guarded,
+    );
     let batch = Batch {
         run: RunId::new(),
         kind: BatchKind::Replay {
@@ -174,8 +260,17 @@ async fn telemetry_payloads_use_the_callers_class_grants(db: devkit::pg::TestDat
         1
     );
     tx.commit().await.unwrap();
-    let answer = ask(&mut conn, "telemetry | fields payload").await;
-    assert_eq!(column(&answer, "payload"), [json!({"withheld": "guarded"})]);
+    // A promoted field carries the same withholding marker as the payload.
+    // It must not supply a number for filtering or aggregation.
+    let projection = "telemetry | fields payload, keys_computed";
+    let answer = ask(&mut conn, projection).await;
+    for field in ["payload", "keys_computed"] {
+        assert_eq!(column(&answer, field), [json!({"withheld": "guarded"})]);
+    }
+    let measured = "telemetry | agg count(keys_computed) as measured";
+    assert_eq!(ask(&mut conn, measured).await.rows[0]["measured"], 0);
+    let positive = "telemetry where keys_computed > 0";
+    assert_eq!(ask(&mut conn, positive).await.total, 0);
     assert!(
         crate::telemetry::recent(
             &mut conn,
@@ -188,10 +283,11 @@ async fn telemetry_payloads_use_the_callers_class_grants(db: devkit::pg::TestDat
     );
     let answer = ask(&mut conn, "telemetry where payload.name = example").await;
     assert_eq!(answer.total, 0);
-    sqlx::query("SELECT set_config('sinex.grants', 'guarded', false)")
-        .execute(&mut conn)
-        .await
-        .unwrap();
+    set_grants(&mut conn, "guarded").await.unwrap();
+    let visible = ask(&mut conn, projection).await;
+    assert_eq!(visible.rows[0]["keys_computed"].as_f64(), Some(3.0));
+    assert_eq!(ask(&mut conn, measured).await.rows[0]["measured"], 1);
+    assert_eq!(ask(&mut conn, positive).await.total, 1);
     let payload: Value = sqlx::query_scalar(
         "SELECT payload FROM core.visible_events WHERE event_type = 'sinex.telemetry'",
     )
@@ -217,38 +313,17 @@ async fn telemetry_uses_admission_commit_order_and_visibility(db: devkit::pg::Te
     let mut conn = crate::AdmissionContext::connect(&db.url(None))
         .await
         .unwrap();
-    let event = Event::build(
-        &sinex_model::event_types::telemetry::SinexTelemetry {
+    let event = telemetry_event(
+        SinexTelemetry {
             component: "writer".into(),
             name: "".into(),
             sampled_at: Timestamp::now(),
             measures: Default::default(),
         },
-        "sinex.telemetry",
-        Origin::Record {
-            location: RecordLocation {
-                material: MaterialId::new(),
-                record_offset: 0,
-            },
-            output_index: 0,
-        },
-        ReadingOrder(0),
-        [0; 32],
         Class::Open,
-    )
-    .unwrap();
+    );
     let event_id = event.id;
-    let batch = Batch {
-        run: RunId::new(),
-        kind: BatchKind::Api {
-            actor: "test".into(),
-        },
-        records: vec![RecordOutcome::Events {
-            location: None,
-            events: vec![event],
-        }],
-        archive: vec![],
-    };
+    let batch = telemetry_batch(vec![event]);
     for admitted in [1, 0] {
         let mut tx = conn.begin().await.unwrap();
         assert_eq!(

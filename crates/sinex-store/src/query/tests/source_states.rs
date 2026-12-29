@@ -136,7 +136,16 @@ async fn status_source_rows_match_paged_rows_without_calendar_scratch(
     for grants in ["", "guarded"] {
         let mut direct = sqlx::PgConnection::connect(&url).await.unwrap();
         set_grants(&mut direct, grants).await.unwrap();
-        let rows = source_rows(&mut direct, &ctx()).await.unwrap();
+        let rows = source_rows(&mut direct, &ctx(), false).await.unwrap();
+        let brief = source_rows(&mut direct, &ctx(), true).await.unwrap();
+        assert_eq!(rows.len(), brief.len());
+        for (row, short) in rows.iter().zip(brief) {
+            assert_eq!(
+                short,
+                json!({"binding":row["binding"], "state":row["state"],
+                "reason":row["reason"], "last_event":row["last_event"]})
+            );
+        }
         assert!(
             rows.len() > 1000,
             "status includes sources beyond one public page"
@@ -722,4 +731,213 @@ async fn a_source_whose_only_input_waits_whole_is_waiting_with_its_bytes(
         run(&mut conn, query, None, &ctx(), &Page::after(&first)).await,
         Err(Error::StaleCursor)
     ));
+}
+
+#[devkit::test]
+async fn provider_contact_refreshes_expiry_but_a_spool_check_cannot(db: devkit::pg::TestDatabase) {
+    let mut conn = crate::AdmissionContext::connect(&db.url(None))
+        .await
+        .unwrap();
+    let mut provider = source("test.provider", Expectation::continuous_hours(2));
+    provider.shapes = vec!["sqlite-rows".into()];
+    provider.expires_after = Some(Duration::from_secs(86400));
+    write_sources(
+        &mut conn,
+        &[
+            provider,
+            source("test.spool", Expectation::continuous_hours(2)),
+            source("test.export", Expectation::Export),
+            source("test.schedule", Expectation::cadence_hours(2)),
+        ],
+    )
+    .await
+    .unwrap();
+    let old = Timestamp::from_unix_secs(BASE).unwrap();
+    let poll = Timestamp::from_unix_secs(BASE + 15 * 3600).unwrap();
+    let early = Timestamp::from_unix_secs(BASE + 13 * 3600).unwrap();
+    let stream = reading("test.spool", old);
+    let stream_id = stream.id;
+    admit(
+        &mut conn,
+        vec![
+            stream,
+            reading("test.provider", old),
+            reading("test.export", old),
+            coverage("test.schedule", CoverageState::Observed, None, old),
+            coverage(
+                "test.provider",
+                CoverageState::RecordedUnknownCoverage,
+                None,
+                early,
+            ),
+            coverage(
+                "test.spool",
+                CoverageState::RecordedUnknownCoverage,
+                None,
+                early,
+            ),
+        ],
+    )
+    .await;
+    for name in ["test.provider", "test.spool"] {
+        let mut next = coverage(name, CoverageState::RecordedUnknownCoverage, None, poll);
+        next.reading_order = ReadingOrder(1);
+        next.record_hash = [1; 32];
+        admit(&mut conn, vec![next]).await;
+    }
+    let rows = source_rows(&mut conn, &ctx(), false).await.unwrap();
+    let get = |name: &str| rows.iter().find(|r| r["binding"] == name).unwrap();
+    assert_eq!(get("test.provider")["expiry_margin"], 23 * 3600);
+    assert_eq!(get("test.provider")["state"], "capturing");
+    assert_eq!(get("test.spool")["state"], "stalled");
+    assert_eq!(get("test.export")["export_age"], 16 * 3600);
+    assert_eq!(get("test.schedule")["state"], "stalled");
+    for name in ["test.provider", "test.spool", "test.schedule"] {
+        let text = format!(
+            "events where source = {name} AND when >= 2026-09-14 21:00 AND when < 2026-09-14 23:00"
+        );
+        let facet = ask(&mut conn, &text).await.coverage.unwrap();
+        let row = &facet.sources[0];
+        if name == "test.provider" {
+            assert_eq!((row.empty_hours, row.gap_hours), (2, 0));
+        } else {
+            assert_eq!((row.empty_hours, row.gap_hours), (0, 2), "{name}");
+            assert_eq!(row.gaps.len(), 1);
+            let start: jiff::Timestamp = row.gaps[0].from.as_ref().unwrap().parse().unwrap();
+            assert_eq!(start.to_string(), "2026-09-14T10:00:00.000001Z");
+            let state_since: jiff::Timestamp =
+                get(name)["state_since"].as_str().unwrap().parse().unwrap();
+            assert_eq!(start, state_since);
+            assert!(row.gaps[0].to.is_none());
+        }
+    }
+    let watches = source_watches(
+        &mut conn,
+        Timestamp::from_unix_secs(BASE + 16 * 3600).unwrap(),
+    )
+    .await
+    .unwrap();
+    let stream = watches.iter().find(|r| r.name == "test.spool").unwrap();
+    assert_eq!(stream.event, stream_id.0);
+    assert_eq!(
+        stream.stalled.map(Timestamp).unwrap().unix_ns(),
+        i128::from(BASE + 2 * 3600) * 1_000_000_000 + 1_000
+    );
+    let provider = watches.iter().find(|r| r.name == "test.provider").unwrap();
+    assert_eq!(
+        provider.expiring.map(Timestamp),
+        Some(Timestamp::from_unix_secs(BASE + 35 * 3600).unwrap())
+    );
+    assert_eq!(
+        provider.urgent.map(Timestamp),
+        Some(Timestamp::from_unix_secs(BASE + 37 * 3600).unwrap())
+    );
+}
+
+#[devkit::test]
+async fn a_failed_reader_remains_a_gap_after_recovery(db: devkit::pg::TestDatabase) {
+    let mut conn = crate::AdmissionContext::connect(&db.url(None))
+        .await
+        .unwrap();
+    let name = "test.shell";
+    write_sources(&mut conn, &[source(name, Expectation::cadence_hours(1))])
+        .await
+        .unwrap();
+    let failed = coverage(
+        name,
+        CoverageState::Missing,
+        Some("database busy"),
+        Timestamp::from_unix_secs(BASE).unwrap(),
+    );
+    admit(&mut conn, vec![failed]).await;
+    let mut recovered = coverage(
+        name,
+        CoverageState::RecordedUnknownCoverage,
+        None,
+        Timestamp::from_unix_secs(BASE + 7200).unwrap(),
+    );
+    recovered.reading_order = ReadingOrder(1);
+    recovered.record_hash = [1; 32];
+    admit(&mut conn, vec![recovered]).await;
+    let query =
+        "events where source = test.shell AND when >= 2026-09-14 08:00 AND when < 2026-09-14 11:00";
+    let facet = ask(&mut conn, query).await.coverage.unwrap();
+    assert_eq!(facet.sources[0].gap_hours, 2);
+    assert_eq!(
+        facet.sources[0].gaps,
+        [sinex_model::query_reply::RecordedGap {
+            from: Some("2026-09-14T08:00:00Z".into()),
+            to: Some("2026-09-14T10:00:00Z".into()),
+            reason: "stalled".into(),
+        }]
+    );
+}
+
+#[devkit::test]
+async fn coverage_evidence_obeys_the_cut_archives_and_current_grants(db: devkit::pg::TestDatabase) {
+    let mut conn = crate::AdmissionContext::connect(&db.url(None))
+        .await
+        .unwrap();
+    let at = |hours: i64| Timestamp::from_unix_secs(BASE + hours * 3600).unwrap();
+    let failure = |name| {
+        let mut event = coverage(name, CoverageState::Missing, Some("offline"), at(0));
+        event.class = Class::Guarded;
+        event
+    };
+    let failed = failure("test.input");
+    let mut declared = coverage("test.read", CoverageState::Observed, None, at(2));
+    declared.class = Class::Guarded;
+    declared.payload["started_at"] = json!(at(0));
+    declared.payload["completeness"] = json!("complete");
+    let mut restored = coverage("test.input", CoverageState::Observed, None, at(2));
+    restored.class = Class::Guarded;
+    restored.reading_order = ReadingOrder(1);
+    restored.record_hash = [1; 32];
+    let still_missing = failure("test.error");
+    let ids = [still_missing.id.0, declared.id.0, restored.id.0];
+    admit(&mut conn, vec![failed, still_missing, declared]).await;
+    let before = current_seq(&mut conn).await.unwrap();
+    admit(&mut conn, vec![restored]).await;
+    let after = current_seq(&mut conn).await.unwrap();
+    sqlx::query(
+        "INSERT INTO audit.archive_changes(event_id,commit_seq,archived,reason)
+       SELECT id, $2::bigint, true, 'archive' FROM unnest($1::uuid[]) AS u(id)
+       UNION ALL SELECT id, $3::bigint, false, 'restore' FROM unnest($1::uuid[]) AS u(id)",
+    )
+    .bind(ids.as_slice())
+    .bind(after + 1)
+    .bind(after + 2)
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+    let scope = sinex_query::CoverageScope {
+        from: "2026-09-14T08:00:00Z".parse().unwrap(),
+        to: "2026-09-14T11:00:00Z".parse().unwrap(),
+        kinds: None,
+        sources: Some(
+            ["test.error", "test.input", "test.read"]
+                .map(str::to_owned)
+                .into(),
+        ),
+    };
+    for (cut, grants, gaps, empty) in [
+        (0, "guarded", [0, 0], 0),
+        (before, "guarded", [3, 3], 2),
+        (after, "guarded", [3, 2], 2),
+        (after + 1, "guarded", [0, 3], 0),
+        (after + 2, "guarded", [3, 2], 2),
+        (after + 2, "", [0, 0], 0),
+    ] {
+        set_grants(&mut conn, grants).await.unwrap();
+        let facet = crate::coverage::facet(&mut conn, &scope, cut, after + 2, ctx().now)
+            .await
+            .unwrap();
+        let rows = facet.sources;
+        assert_eq!(
+            [rows[0].gap_hours, rows[1].gap_hours],
+            gaps,
+            "at {cut} with {grants}"
+        );
+        assert_eq!(rows[2].empty_hours, empty, "at {cut} with {grants}");
+    }
 }

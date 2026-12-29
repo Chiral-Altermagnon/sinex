@@ -7,97 +7,81 @@ use sinex_model::lifecycle::{Act, Scope};
 use sinex_store::query::{LifecycleUnits, Question};
 use sqlx::Connection;
 
-/// A lifecycle request's scope options, as the command table names them.
-struct ScopeArgs {
-    pub target: Option<String>,
-    pub material: Vec<String>,
-    pub run: Option<String>,
-    pub source: Option<String>,
-    pub since: Option<String>,
-    pub until: Option<String>,
-    pub operation: Option<String>,
-    pub material_only: bool,
-}
-
 enum TombstoneTarget {
     Scope(Scope),
     Selection(String),
 }
 
-impl ScopeArgs {
-    fn target(self, ctx: &Context) -> Result<TombstoneTarget> {
-        let provided = [
-            self.target.is_some(),
-            !self.material.is_empty(),
-            self.run.is_some(),
-            self.source.is_some(),
-            self.operation.is_some(),
-        ];
-        if provided.into_iter().filter(|given| *given).count() != 1 {
-            return Err(Error::bad_request(
-                "name exactly one scope: a reference or query, --material, --run, --source or --operation",
-            ));
+fn tombstone_target(request: domain::Tombstone, ctx: &Context) -> Result<TombstoneTarget> {
+    let provided = [
+        request.target.is_some(),
+        !request.material.is_empty(),
+        request.run.is_some(),
+        request.source.is_some(),
+        request.operation.is_some(),
+    ];
+    if provided.into_iter().filter(|given| *given).count() != 1 {
+        return Err(Error::bad_request(
+            "name exactly one scope: a reference or query, --material, --run, --source or --operation",
+        ));
+    }
+    if request.source.is_none()
+        && (request.since.is_some() || request.until.is_some() || request.material_only)
+    {
+        return Err(Error::bad_request(
+            "--since, --until and --material-only narrow --source",
+        ));
+    }
+    let scope = if !request.material.is_empty() {
+        Scope::Materials {
+            materials: request
+                .material
+                .iter()
+                .map(|material| uuid("material", material).map(sinex_model::MaterialId))
+                .collect::<Result<_>>()?,
         }
-        if self.source.is_none()
-            && (self.since.is_some() || self.until.is_some() || self.material_only)
-        {
-            return Err(Error::bad_request(
-                "--since, --until and --material-only narrow --source",
-            ));
+    } else if let Some(run) = &request.run {
+        Scope::Run {
+            run: RunId(uuid("run", run)?),
         }
-        let scope = if !self.material.is_empty() {
-            Scope::Materials {
-                materials: self
-                    .material
-                    .iter()
-                    .map(|material| uuid("material", material).map(sinex_model::MaterialId))
-                    .collect::<Result<_>>()?,
-            }
-        } else if let Some(run) = &self.run {
-            Scope::Run {
-                run: RunId(uuid("run", run)?),
-            }
-        } else if let Some(operation) = &self.operation {
-            Scope::Operation {
-                operation: OperationId(uuid("operation", operation)?),
-            }
-        } else if let Some(source) = self.source {
-            let after = self
-                .since
-                .as_deref()
-                .map(|text| timestamp(ctx, "since", text))
-                .transpose()?;
-            let before = self
-                .until
-                .as_deref()
-                .map(|text| timestamp(ctx, "until", text))
-                .transpose()?;
-            if self.material_only {
-                let declaration = sinex_sources::sources::sinnix_lake::lake_source(&source)
-                    .filter(|source| source.material_only.is_some())
-                    .ok_or_else(|| {
-                        Error::bad_request("the source declares no material-only rule")
-                    })?;
-                Scope::MaterialOnly {
-                    source,
-                    parser_version: declaration.spec.parser_version,
-                    after,
-                    before,
-                }
-            } else {
-                Scope::Source {
-                    source,
-                    after,
-                    before,
-                }
+    } else if let Some(operation) = &request.operation {
+        Scope::Operation {
+            operation: OperationId(uuid("operation", operation)?),
+        }
+    } else if let Some(source) = request.source {
+        let after = request
+            .since
+            .as_deref()
+            .map(|text| timestamp(ctx, "since", text))
+            .transpose()?;
+        let before = request
+            .until
+            .as_deref()
+            .map(|text| timestamp(ctx, "until", text))
+            .transpose()?;
+        if request.material_only {
+            let declaration = sinex_sources::sources::sinnix_lake::lake_source(&source)
+                .filter(|source| source.material_only.is_some())
+                .ok_or_else(|| Error::bad_request("the source declares no material-only rule"))?;
+            Scope::MaterialOnly {
+                source,
+                parser_version: declaration.spec.parser_version,
+                after,
+                before,
             }
         } else {
-            return Ok(TombstoneTarget::Selection(
-                self.target.expect("one scope was given"),
-            ));
-        };
-        Ok(TombstoneTarget::Scope(scope))
-    }
+            Scope::Source {
+                source,
+                after,
+                before,
+            }
+        }
+    } else {
+        return Ok(TombstoneTarget::Selection(
+            request.target.expect("one scope was given"),
+        ));
+    };
+    Ok(TombstoneTarget::Scope(scope))
 }
 
 fn uuid(what: &str, text: &str) -> Result<uuid::Uuid> {
@@ -108,33 +92,10 @@ impl Api {
     pub(super) async fn tombstone_request(
         &self,
         caller: &Caller,
-        request: Request,
-    ) -> Result<Reply> {
-        let Request::Tombstone {
-            material_only,
-            target,
-            material,
-            run,
-            source,
-            since,
-            until,
-            operation,
-            dry_run,
-        } = request
-        else {
-            unreachable!("tombstone request")
-        };
-        let target = ScopeArgs {
-            target,
-            material,
-            run,
-            source,
-            since,
-            until,
-            operation,
-            material_only,
-        }
-        .target(&self.context())?;
+        request: domain::Tombstone,
+    ) -> Result<Answer<Value>> {
+        let dry_run = request.dry_run.unwrap_or(false);
+        let target = tombstone_target(request, &self.context())?;
         let writer = self.writer()?;
         let mut conn = self.acquire(caller).await?;
         let operation = match target {
@@ -185,19 +146,18 @@ impl Api {
             }
         };
         Ok(
-            crate::lifecycle::run_operation(
-                &mut conn,
-                writer,
-                &operation,
-                dry_run.unwrap_or(false),
-            )
-            .await?
-            .reply(),
+            crate::lifecycle::run_operation(&mut conn, writer, &operation, dry_run)
+                .await?
+                .reply(),
         )
     }
 
-    pub(super) async fn replay_request(&self, caller: &Caller, request: Request) -> Result<Reply> {
-        let Request::Replay {
+    pub(super) async fn replay_request(
+        &self,
+        caller: &Caller,
+        request: domain::Replay,
+    ) -> Result<Answer<Value>> {
+        let domain::Replay {
             sealed,
             material,
             binding,
@@ -207,10 +167,7 @@ impl Api {
             dry_run,
             every_change,
             batch_events,
-        } = request
-        else {
-            unreachable!("replay request");
-        };
+        } = request;
         if batch_events == Some(0) {
             return Err(Error::bad_request(
                 "--batch-events needs at least one reading per batch",
@@ -252,19 +209,16 @@ impl Api {
     pub(super) async fn recompute_request(
         &self,
         caller: &Caller,
-        request: Request,
-    ) -> Result<Reply> {
-        let Request::Recompute {
+        request: domain::Recompute,
+    ) -> Result<Answer<Value>> {
+        let domain::Recompute {
             derivation,
             compare,
             switch,
             since,
             until,
             examples,
-        } = request
-        else {
-            unreachable!("recompute request");
-        };
+        } = request;
         let context = self.context();
         let since = since
             .as_deref()
@@ -274,32 +228,65 @@ impl Api {
             .as_deref()
             .map(|text| timestamp(&context, "until", text))
             .transpose()?;
-        let range = (since.is_some() || until.is_some()).then(|| {
-            (
-                since.unwrap_or(sinex_model::Timestamp(time::OffsetDateTime::UNIX_EPOCH)),
-                until.unwrap_or_else(sinex_model::Timestamp::now),
-            )
-        });
-        self.recompute(
-            caller,
-            &derivation,
-            compare.unwrap_or(false),
-            switch,
-            range,
-            usize::try_from(examples.unwrap_or(5)).unwrap_or(usize::MAX),
+        let range = sinex_store::derivations::InputTimes::from_bounds(since, until);
+        let derivation = derivation.as_str();
+        let compare = compare.unwrap_or(false);
+        let examples = usize::try_from(examples.unwrap_or(5)).unwrap_or(usize::MAX);
+        let writer = self.writer()?;
+        let conn = self.acquire(caller).await?;
+        let mut driver = crate::derivation_runner::DerivationRunner::for_one(
+            conn,
+            writer.clone(),
+            derivation,
+            &self.host,
+            &self.derivations,
+            sinex_model::time_settings::TimeSettings::from_parts(
+                self.zone.clone(),
+                self.day_start,
+            )?,
+            crate::build_identity::current()?,
         )
-        .await
+        .await?
+        .with_blobs(self.blobs.clone());
+        let result = if let Some(comparison) = switch {
+            if compare || range.is_some() {
+                Err(Error::bad_request(
+                    "switch requires a comparison ID and no compare or range options",
+                ))
+            } else {
+                driver.switch(derivation, comparison, caller.actor).await
+                    .map(|count| json!({"derivation": derivation, "comparison": comparison, "keys_marked": count}))
+            }
+        } else if compare {
+            driver
+                .compare(derivation, range, examples)
+                .await
+                .map(|cmp| json!({ "comparison": cmp.id, "summary": cmp.to_string() }))
+        } else {
+            driver.recompute_all(derivation, range).await.map(|r| {
+                json!({
+                    "derivation": derivation,
+                    "keys_marked": r.keys_marked,
+                    "inputs_read": r.inputs_read,
+                })
+            })
+        };
+        let ended = driver.end_runs().await;
+        let result = result?;
+        ended?;
+        Ok(Answer::ok(result))
     }
 
-    pub(super) async fn comparisons(&self, caller: &Caller, request: Request) -> Result<Reply> {
-        let Request::Comparisons {
+    pub(super) async fn comparisons(
+        &self,
+        caller: &Caller,
+        request: domain::Comparisons,
+        cursor: Option<String>,
+    ) -> Result<Answer<Value>> {
+        let domain::Comparisons {
             derivation,
             page_size,
-            cursor,
-        } = request
-        else {
-            unreachable!("comparisons request");
-        };
+        } = request;
         let page_size = i64::try_from(page_size.unwrap_or(50)).unwrap_or(i64::MAX);
         if page_size == 0 {
             return Err(Error::bad_value("page size must be positive"));
@@ -326,46 +313,20 @@ impl Api {
         };
         let rows: Vec<Value> = kept.into_iter().map(|comparison| json!({
             "id": comparison.id, "derivation": comparison.derivation, "version": comparison.version,
-            "context": comparison.context, "since": comparison.range.and_then(|range| range.0),
-            "until": comparison.range.and_then(|range| range.1), "made_at": comparison.made_at,
+            "context": comparison.context, "since": comparison.range.and_then(|range| range.bounds().0),
+            "until": comparison.range.and_then(|range| range.bounds().1), "made_at": comparison.made_at,
             "keys": comparison.keys, "unchanged": comparison.unchanged, "added": comparison.added,
             "changed": comparison.changed, "removed": comparison.removed, "examples": comparison.examples,
         })).collect();
-        Ok(Reply::Ok {
-            result: json!({ "total": rows.len(), "rows": rows, "page": { "cursor": cursor } }),
-        })
+        Ok(Answer::ok(
+            json!({ "total": null, "rows": rows, "page": { "cursor": cursor } }),
+        ))
     }
 
-    pub(super) async fn stage_request(&self, caller: &Caller, request: Request) -> Result<Reply> {
-        let Request::Stage {
-            path,
-            parser,
-            account,
-            export_date,
-            follow,
-            batch_events,
-        } = request
-        else {
-            unreachable!("stage request");
-        };
-        self.stage(
-            caller,
-            &path,
-            &parser,
-            account,
-            export_date,
-            follow.unwrap_or(false),
-            batch_events,
-        )
-        .await
-    }
-
-    pub(super) async fn stage_list(&self, caller: &Caller, active: bool) -> Result<Reply> {
+    pub(super) async fn stage_list(&self, caller: &Caller, active: bool) -> Result<Answer<Value>> {
         let mut conn = self.acquire(caller).await?;
         let stages = sinex_store::stages::list(&mut conn, active).await?;
-        Ok(Reply::Ok {
-            result: json!({ "stages": stages }),
-        })
+        Ok(Answer::ok(json!({ "stages": stages })))
     }
 
     /// The writer, which only `sinexd run` holds.
@@ -375,7 +336,7 @@ impl Api {
 
     /// Continue an operation from its saved position: a lifecycle operation
     /// or a replay.
-    pub(super) async fn resume(&self, caller: &Caller, operation: &str) -> Result<Reply> {
+    pub(super) async fn resume(&self, caller: &Caller, operation: &str) -> Result<Answer<Value>> {
         let operation = OperationId(uuid("operation", operation)?);
         let writer = self.writer()?;
         let mut conn = self.acquire(caller).await?;
@@ -428,7 +389,7 @@ impl Api {
         mut o: crate::replay::Options,
         all: bool,
         sealed: bool,
-    ) -> Result<Reply> {
+    ) -> Result<Answer<Value>> {
         if sealed {
             if caller.actor != "operator" || !caller.grants.split(',').any(|g| g == "sealed") {
                 return Err(Error::refused(
@@ -446,60 +407,7 @@ impl Api {
         let mut conn = self.acquire(caller).await?;
         let compare = o.compare;
         let report = crate::replay::run(&mut conn, &self.blobs, writer, o).await?;
-        Ok(Reply::Ok {
-            result: report.to_json(compare, all),
-        })
-    }
-
-    pub(super) async fn recompute(
-        &self,
-        caller: &Caller,
-        derivation: &str,
-        compare: bool,
-        switch: Option<i64>,
-        range: Option<(sinex_model::Timestamp, sinex_model::Timestamp)>,
-        examples: usize,
-    ) -> Result<Reply> {
-        let writer = self.writer()?;
-        let conn = self.acquire(caller).await?;
-        let mut driver = crate::derivation_runner::DerivationRunner::for_one(
-            conn,
-            writer.clone(),
-            derivation,
-            &self.host,
-            &self.derivations,
-            sinex_model::time_settings::TimeSettings::from_parts(self.zone.clone(), self.day_start),
-            crate::build_identity::current()?,
-        )
-        .await?
-        .with_blobs(self.blobs.clone());
-        let result = if let Some(comparison) = switch {
-            if compare || range.is_some() {
-                Err(Error::bad_request(
-                    "switch requires a comparison ID and no compare or range options",
-                ))
-            } else {
-                driver.switch(derivation, comparison, caller.actor).await
-                    .map(|count| json!({"derivation": derivation, "comparison": comparison, "keys_marked": count}))
-            }
-        } else if compare {
-            driver
-                .compare(derivation, range, examples)
-                .await
-                .map(|cmp| json!({ "comparison": cmp.id, "summary": cmp.to_string() }))
-        } else {
-            driver.recompute_all(derivation, range).await.map(|r| {
-                json!({
-                    "derivation": derivation,
-                    "keys_marked": r.keys_marked,
-                    "inputs_read": r.inputs_read,
-                })
-            })
-        };
-        let ended = driver.end_runs().await;
-        let result = result?;
-        ended?;
-        Ok(Reply::Ok { result })
+        Ok(Answer::ok(report.to_json(compare, all)))
     }
 
     pub(super) async fn crawl(
@@ -508,7 +416,7 @@ impl Api {
         urls: Vec<String>,
         limit: Option<u64>,
         pause: u64,
-    ) -> Result<Reply> {
+    ) -> Result<Answer<Value>> {
         let writer = self.writer()?;
         let mut conn = self.acquire(caller).await?;
         let totals = crate::crawl::run(
@@ -521,30 +429,28 @@ impl Api {
             std::time::Duration::from_secs(pause),
         )
         .await?;
-        Ok(Reply::Ok {
-            result: json!({ "crawl": totals.to_json() }),
-        })
+        Ok(Answer::ok(json!({ "crawl": totals.to_json() })))
     }
 }
 
 impl Api {
     /// Stage `paths`, each with the parser named for it or recognised by
     /// detection, in the background; with `follow`, answer when it ends.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Keep stage options aligned with the public command fields before building the validated plan"
-    )]
-    pub(super) async fn stage(
+    pub(super) async fn stage_request(
         &self,
         caller: &Caller,
-        paths: &[String],
-        parsers: &[String],
-        account: Option<String>,
-        export_date: Option<String>,
-        follow: bool,
-        batch_events: Option<u64>,
-    ) -> Result<Reply> {
-        let items = crate::stage::items(paths, parsers)?;
+        request: domain::Stage,
+    ) -> Result<Answer<Value>> {
+        let domain::Stage {
+            path,
+            parser,
+            account,
+            export_date,
+            follow,
+            batch_events,
+        } = request;
+        let items = crate::stage::items(&path, &parser)?;
+        let follow = follow.unwrap_or(false);
         if let Some(date) = &export_date {
             sinex_source_core::binding::export_order(date).map_err(Error::bad_request)?;
         }
@@ -567,7 +473,7 @@ impl Api {
 
     /// Read a stage that did not end again, from its recorded plan, its
     /// saved progress and its bindings' cursors, and answer when it ends.
-    async fn resume_stage(&self, caller: &Caller, operation: OperationId) -> Result<Reply> {
+    async fn resume_stage(&self, caller: &Caller, operation: OperationId) -> Result<Answer<Value>> {
         let mut conn = self.acquire(caller).await?;
         let stored = sinex_store::stages::show(&mut conn, operation)
             .await?
@@ -592,7 +498,7 @@ impl Api {
         request: crate::stage::Request,
         resume: bool,
         follow: bool,
-    ) -> Result<Reply> {
+    ) -> Result<Answer<Value>> {
         let writer = self.writer()?.clone();
         let planned = request.clone();
         let config = self.source_config.clone();
@@ -664,14 +570,14 @@ impl Api {
             outcome
         });
         if !follow && let Ok(started) = started.await {
-            return Ok(Reply::Ok {
-                result: serde_json::to_value(started).expect("stage report serializes"),
-            });
+            return Ok(Answer::ok(
+                serde_json::to_value(started).expect("stage report serializes"),
+            ));
         }
         let outcome = task.await??;
         let result = serde_json::to_value(&outcome).expect("stage report serializes");
         if outcome.failures.is_empty() {
-            return Ok(Reply::Ok { result });
+            return Ok(Answer::ok(result));
         }
         let reason = format!(
             "stage {} stopped early; `resume {}` reads it again once the cause is cleared: {}",
@@ -679,23 +585,25 @@ impl Api {
             outcome.operation.0,
             outcome.failures.join("; ")
         );
-        Ok(Reply::StoppedEarly {
-            failure: sinex_protocol::stopped_early(command_surface::Failure::new(
+        Ok(Answer::error_after(
+            result,
+            sinex_protocol::stopped_early(command_surface::Failure::new(
                 command_surface::FailureKind::Io,
                 reason,
             )),
-            result,
-        })
+        ))
     }
 
-    pub(super) async fn stage_show(&self, caller: &Caller, operation: &str) -> Result<Reply> {
+    pub(super) async fn stage_show(
+        &self,
+        caller: &Caller,
+        operation: &str,
+    ) -> Result<Answer<Value>> {
         let operation = OperationId(uuid("operation", operation)?);
         let mut conn = self.acquire(caller).await?;
         let stage = sinex_store::stages::show(&mut conn, operation)
             .await?
             .ok_or_else(|| Error::not_found(format!("no stage operation {}", operation.0)))?;
-        Ok(Reply::Ok {
-            result: json!(stage),
-        })
+        Ok(Answer::ok(json!(stage)))
     }
 }

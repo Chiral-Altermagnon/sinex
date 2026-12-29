@@ -1,7 +1,7 @@
 use sinex_protocol::{Ingress, Subjects};
 use sinex_source_core::Reader;
 use sinex_source_core::drivers::producer::{Position, Producer, Store};
-use std::{path::Path, time::Duration};
+use std::time::Duration;
 #[path = "../../../sinex-source-core/tests/support/producer.rs"]
 mod support;
 use support::standin;
@@ -40,75 +40,48 @@ async fn a_spool_is_produced_once_material_first() {
     .await
     .unwrap();
 
-    let spool = driver.spool.clone();
-    let mut poll = |producer_positions: &Path| {
-        let p = Position::load(producer_positions, "hyprland@h").unwrap();
-        driver.poll(&p.cursor).unwrap()
-    };
-    let sent = producer
-        .produce(
-            &source,
-            "hyprland@h",
-            poll(&positions),
-            &store,
-            &positions,
-            &spool,
-        )
+    let (_, mut binding) =
+        sinex_sources::live::binding("hyprland", &driver.spool, "h", serde_json::Value::Null)
+            .unwrap();
+    binding.name = "hyprland@h".into();
+    let (first, recovered) = producer
+        .position(&binding.name, &positions, &store)
+        .await
+        .unwrap();
+    assert!(!recovered);
+    let acquired = driver.poll(&first.cursor).unwrap();
+    let mut committed = producer
+        .produce(&source, &binding, first, acquired, &store, &positions)
         .await
         .unwrap();
     assert_eq!(
-        (sent.materials, sent.events, sent.admitted, sent.unread),
-        (1, 2, 2, 0)
+        committed.cursor,
+        Position::load(&positions, &binding.name).unwrap().cursor
     );
+    assert!(committed.capture_failures.is_empty());
     let position_file = || {
         use std::os::unix::fs::MetadataExt;
         let meta = std::fs::metadata(positions.join("hyprland_h.json")).unwrap();
         (meta.ino(), meta.mtime_nsec(), meta.mtime())
     };
-    let again = producer
-        .produce(
-            &source,
-            "hyprland@h",
-            poll(&positions),
-            &store,
-            &positions,
-            &spool,
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        again.events, 0,
-        "the position advanced; nothing is sent twice"
-    );
-    // Once the spool's last change is older than the racy-clean margin, a
-    // poll that finds nothing new has nothing new to record either.
-    std::thread::sleep(Duration::from_nanos(
-        2 * sinex_source_core::drivers::append_file::RACY_NS as u64,
-    ));
-    producer
-        .produce(
-            &source,
-            "hyprland@h",
-            poll(&positions),
-            &store,
-            &positions,
-            &spool,
-        )
-        .await
-        .unwrap();
-    let saved = position_file();
-    let idle = producer
-        .produce(
-            &source,
-            "hyprland@h",
-            poll(&positions),
-            &store,
-            &positions,
-            &spool,
-        )
-        .await
-        .unwrap();
-    assert_eq!(idle.events, 0);
+    // Include an immediate retry and polls past the racy-clean margin.
+    let mut saved = position_file();
+    for turn in 0..3 {
+        if turn == 1 {
+            std::thread::sleep(Duration::from_nanos(
+                2 * sinex_source_core::drivers::append_file::RACY_NS as u64,
+            ));
+        }
+        let acquired = driver.poll(&committed.cursor).unwrap();
+        assert!(acquired.material.is_none());
+        committed = producer
+            .produce(&source, &binding, committed, acquired, &store, &positions)
+            .await
+            .unwrap();
+        if turn == 1 {
+            saved = position_file();
+        }
+    }
     assert_eq!(
         position_file(),
         saved,
@@ -126,9 +99,18 @@ async fn a_spool_is_produced_once_material_first() {
         matches!(frames.first(), Some(Ingress::Material { .. })),
         "material first"
     );
-    let Some(Ingress::Events { events, .. }) = frames.get(1) else {
+    assert_eq!(
+        frames.len(),
+        2,
+        "one material and one event frame across all polls"
+    );
+    let Some(Ingress::Events {
+        events, failures, ..
+    }) = frames.get(1)
+    else {
         panic!("events after the material: {frames:?}")
     };
+    assert!(failures.is_empty());
     let types: Vec<&str> = events.iter().map(|e| e.kind.name.as_str()).collect();
     assert_eq!(types, vec!["window.focused", "window.closed"]);
     assert!(
@@ -153,27 +135,20 @@ async fn draining_after_moving_session_storage_keeps_names_and_positions() {
     let state = root.path().join("state");
     let spool = state.join("spool/hyprland");
     let mut writer = SpoolWriter::open(&spool, Rotation::default()).unwrap();
-    for line in [
-        &b"activewindow>>kitty,synthetic"[..],
-        &b"activewindowv2>>55aa"[..],
-    ] {
-        writer.append(sinex_model::Timestamp::now(), line).unwrap();
+    let first = b"activewindow>>kitty,synthetic\n";
+    let second = b"activewindowv2>>55aa\n";
+    let times = [1_700_000_000_000_000_001_i64, 1_700_000_000_000_000_002];
+    for (time, line) in times.into_iter().zip([first.as_slice(), second.as_slice()]) {
+        writer
+            .append(Timestamp::from_unix_ns(i128::from(time)).unwrap(), line)
+            .unwrap();
     }
     writer.sync().unwrap();
     drop(writer);
-    let segment = spool.join("000000000000.ndjson");
-    let captured = std::fs::read(&segment).unwrap();
-    let records: Vec<serde_json::Value> = captured
-        .split_inclusive(|byte| *byte == b'\n')
-        .map(|record| serde_json::from_slice(record).unwrap())
-        .collect();
-    assert_eq!(records.len(), 2);
-    assert_eq!(records[0]["line"], "activewindow>>kitty,synthetic");
-    assert_eq!(records[1]["line"], "activewindowv2>>55aa");
+    let segment = spool.join("000000000000.stream");
+    let physical = std::fs::read(&segment).unwrap();
+    let captured = [first.as_slice(), second.as_slice()].concat();
     let metadata = std::fs::metadata(&segment).unwrap();
-    let changed = (i128::from(metadata.mtime()) * 1_000_000_000
-        + i128::from(metadata.mtime_nsec()))
-    .max(i128::from(metadata.ctime()) * 1_000_000_000 + i128::from(metadata.ctime_nsec()));
     let context = discovery::DiscoveryContext {
         host: "h".into(),
         spool: state.join("spool"),
@@ -198,22 +173,40 @@ async fn draining_after_moving_session_storage_keeps_names_and_positions() {
         ack_wait: sinex_source_core::drivers::producer::ACK_WAIT,
         retry: live::Backoff::PUBLISHING,
     };
+    // Commit the native part before the drain closes it for rollback.
+    let mut producer = Producer::connect(
+        nats.url(),
+        None,
+        connection.subjects.clone(),
+        &connection.producer,
+        &sinex_protocol::ProducerHello::default(),
+    )
+    .await
+    .unwrap()
+    .upload_bytes(store.clone());
+    let binding = &bindings.iter().find(|(_, b)| b.name == name).unwrap().1;
+    let (position, recovered) = producer.position(&name, &positions, &store).await.unwrap();
+    assert!(!recovered);
+    let mut driver = sinex_sources::sources::hyprland::driver(spool.clone(), "h".into());
     let first_started = Timestamp::now().unix_ns();
-    live::drain(&connection, &store, &positions, &context, bindings)
+    let acquired = driver.poll(&position.cursor).unwrap();
+    let source = sinex_sources::sources::hyprland::source();
+    producer
+        .produce(&source, binding, position, acquired, &store, &positions)
         .await
         .unwrap();
     let first_ended = Timestamp::now().unix_ns();
-    let admitted = Position::load(&positions, &name).unwrap();
+    drop(producer);
     let first_cursor: live_stream::Cursor =
-        serde_json::from_value(admitted.cursor.clone()).unwrap();
+        serde_json::from_value(Position::load(&positions, &name).unwrap().cursor).unwrap();
     let first_inner: append_file::Cursor =
         serde_json::from_value(first_cursor.inner.clone()).unwrap();
     assert!((first_started..=first_ended).contains(&first_inner.looked_ns));
     assert_eq!(first_cursor.segment, 0);
     assert_eq!(first_cursor.part_base, 0);
     assert_eq!(first_inner.part_index, 0);
-    assert_eq!(first_inner.offset, captured.len() as u64);
-    assert_eq!(first_inner.size, captured.len() as u64);
+    assert_eq!(first_inner.offset, physical.len() as u64);
+    assert_eq!(first_inner.size, physical.len() as u64);
     assert_eq!(first_inner.through, captured.len());
     assert_eq!(first_inner.inode, metadata.ino());
     assert_eq!(
@@ -226,7 +219,7 @@ async fn draining_after_moving_session_storage_keeps_names_and_positions() {
     );
     assert_eq!(
         first_inner.window,
-        Some(blake3::hash(&captured).to_hex().to_string())
+        Some(blake3::hash(&physical).to_hex().to_string())
     );
     assert_eq!(first_cursor.last_material, first_inner.material);
 
@@ -263,6 +256,14 @@ async fn draining_after_moving_session_storage_keeps_names_and_positions() {
     assert_eq!(material.manifest.order_base, Some(0));
     assert_eq!(material.manifest.detail("host").as_str(), Some("h"));
     assert_eq!(material.manifest.detail("spool_segment").as_u64(), Some(0));
+    assert_eq!(
+        material.manifest.detail("received_ns"),
+        &serde_json::json!(times)
+    );
+    assert_eq!(
+        material.manifest.records,
+        Some(vec![(0, first.len()), (first.len(), captured.len())])
+    );
     assert_eq!(
         material.blob,
         format!("blake3:{}", blake3::hash(&captured).to_hex())
@@ -314,8 +315,8 @@ async fn draining_after_moving_session_storage_keeps_names_and_positions() {
     .unwrap()
     .read_to_end(&mut decoded)
     .unwrap();
-    assert_eq!(decoded, captured, "receiver kept the captured spool bytes");
-    let second_record = captured.iter().position(|byte| *byte == b'\n').unwrap() + 1;
+    assert_eq!(decoded, captured, "receiver kept the original source bytes");
+    let second_record = first.len();
     let events: Vec<_> = offered
         .iter()
         .flat_map(|frame| match frame {
@@ -348,6 +349,29 @@ async fn draining_after_moving_session_storage_keeps_names_and_positions() {
             .count(),
         1
     );
+    let drain_started = Timestamp::now().unix_ns();
+    live::drain(&connection, &store, &positions, &context, bindings)
+        .await
+        .unwrap();
+    let drain_ended = Timestamp::now().unix_ns();
+    let admitted = Position::load(&positions, &name).unwrap();
+    let drained: live_stream::Cursor = serde_json::from_value(admitted.cursor.clone()).unwrap();
+    let drained_inner: append_file::Cursor = serde_json::from_value(drained.inner).unwrap();
+    assert_eq!((drained.segment, drained.part_base), (1, 1));
+    assert_eq!(drained.last_material, Some(material.id));
+    assert_eq!((drained_inner.offset, drained_inner.size), (0, 0));
+    assert!(drained_inner.material.is_none());
+    assert!((drain_started..=drain_ended).contains(&drained_inner.looked_ns));
+    assert!(!segment.exists());
+    let sentinel = spool.join("000000000001.ndjson");
+    let sentinel_meta = sentinel.metadata().unwrap();
+    assert_eq!(sentinel_meta.len(), 0);
+    assert_eq!(drained_inner.inode, sentinel_meta.ino());
+    let changed = (i128::from(sentinel_meta.mtime()) * 1_000_000_000
+        + i128::from(sentinel_meta.mtime_nsec()))
+    .max(
+        i128::from(sentinel_meta.ctime()) * 1_000_000_000 + i128::from(sentinel_meta.ctime_nsec()),
+    );
     let destination = root.path().join("relocated-state");
     std::fs::rename(&state, &destination).unwrap();
     symlink(&destination, &state).unwrap();
@@ -366,14 +390,14 @@ async fn draining_after_moving_session_storage_keeps_names_and_positions() {
     let after = Position::load(&positions, &name).unwrap();
     let second_cursor: live_stream::Cursor = serde_json::from_value(after.cursor.clone()).unwrap();
     let second_inner: append_file::Cursor = serde_json::from_value(second_cursor.inner).unwrap();
-    if second_inner.looked_ns != first_inner.looked_ns {
+    if second_inner.looked_ns != drained_inner.looked_ns {
         assert!(
-            second_inner.looked_ns > first_inner.looked_ns,
+            second_inner.looked_ns > drained_inner.looked_ns,
             "refreshed acquisition look is monotone"
         );
         assert!((second_started..=second_ended).contains(&second_inner.looked_ns));
         assert!(
-            (0..append_file::RACY_NS).contains(&(first_inner.looked_ns - changed)),
+            (0..append_file::RACY_NS).contains(&(drained_inner.looked_ns - changed)),
             "only a prior look within the existing racy-file window permits refresh"
         );
     }
@@ -384,7 +408,9 @@ async fn draining_after_moving_session_storage_keeps_names_and_positions() {
     let expected = serde_json::to_value(admitted).unwrap();
     actual["cursor"]["inner"]["looked_ns"] = expected["cursor"]["inner"]["looked_ns"].clone();
     assert_eq!(actual, expected);
-    assert_eq!(std::fs::read(&segment).unwrap(), captured);
+    assert!(!segment.exists());
+    assert_eq!(sentinel.metadata().unwrap().ino(), sentinel_meta.ino());
+    assert_eq!(sentinel.metadata().unwrap().len(), 0);
 
     assert!(destination.join("positions").is_dir());
 }
@@ -401,8 +427,8 @@ async fn drain_retries_pending_frames_then_requires_the_missing_spool() {
     let spool = spool_root.join("hyprland");
     let mut writer = SpoolWriter::open(&spool, Rotation::default()).unwrap();
     for line in [
-        &b"activewindow>>kitty,synthetic retry"[..],
-        &b"activewindowv2>>55aa"[..],
+        &b"activewindow>>kitty,synthetic retry\n"[..],
+        &b"activewindowv2>>55aa\n"[..],
     ] {
         writer.append(sinex_model::Timestamp::now(), line).unwrap();
     }
@@ -536,7 +562,7 @@ async fn session_drain_declares_the_profile_and_retains_a_refused_mixed_spool() 
     };
     let root = tempfile::tempdir().unwrap();
     let spool = root.path().join("integrations");
-    let segment = spool.join("000000000000.ndjson");
+    let segment = spool.join("000000000000.stream");
     let mut writer = SpoolWriter::open(&spool, Rotation::default()).unwrap();
     for line in [
         &br#"{"source":"neovim","event":"BufWritePost","path":"/fixture.rs"}"#[..],
@@ -583,11 +609,12 @@ async fn session_drain_declares_the_profile_and_retains_a_refused_mixed_spool() 
             .cursor
             .is_null()
     );
-    assert!(
-        Producer::unacknowledged_position(&binding.1.name, &positions)
-            .unwrap()
-            .is_some()
-    );
+    let pending = Producer::unacknowledged_position(&binding.1.name, &positions)
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending.cursor["segment"], 0);
+    assert_eq!(pending.cursor["inner"]["offset"], original.len() as u64);
+    assert!(pending.cursor["last_material"].is_string());
     assert_eq!(std::fs::read(&segment).unwrap(), original);
     let offered = |frame: &Ingress| match frame {
         Ingress::Events { events, .. } => {
@@ -640,5 +667,17 @@ async fn session_drain_declares_the_profile_and_retains_a_refused_mixed_spool() 
             .unwrap()
             .is_none()
     );
-    assert!(!Position::load(&positions, &name).unwrap().cursor.is_null());
+    let admitted = Position::load(&positions, &name).unwrap();
+    assert_eq!(admitted.cursor["segment"], 1);
+    assert_eq!(admitted.cursor["part_base"], 1);
+    assert_eq!(admitted.cursor["inner"]["offset"], 0);
+    assert_eq!(
+        admitted.cursor["last_material"],
+        pending.cursor["last_material"]
+    );
+    assert!(!segment.exists());
+    assert_eq!(
+        spool.join("000000000001.ndjson").metadata().unwrap().len(),
+        0
+    );
 }

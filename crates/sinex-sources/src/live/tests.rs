@@ -36,7 +36,7 @@ fn live_bindings_come_from_the_kinds_that_capture() {
 
 use futures::StreamExt;
 use sinex_protocol::{Acknowledgment, Ingress, Subjects};
-use sinex_source_core::drivers::live_stream::{Rotation, SpoolWriter};
+use sinex_source_core::drivers::live_stream::{Rotation, SpoolWriter, segment_records};
 use std::collections::HashMap;
 use std::sync::Mutex;
 
@@ -57,7 +57,7 @@ static SYNTHETIC: InputFormat = InputFormat {
             writer
                 .append(
                     sinex_model::Timestamp::now(),
-                    format!("workspacev2>>{count},synthetic").as_bytes(),
+                    format!("workspacev2>>{count},synthetic\n").as_bytes(),
                 )
                 .map_err(|e| e.to_string())?;
             writer.sync().map_err(|e| e.to_string())?;
@@ -71,6 +71,13 @@ static SYNTHETIC: InputFormat = InputFormat {
     }),
     ..sources::hyprland::FORMAT
 };
+
+fn captured_records(spool: &Path) -> Vec<Vec<u8>> {
+    segment_records(spool, 0)
+        .unwrap()
+        .map(|record| record.unwrap().bytes)
+        .collect()
+}
 
 type ReceivedFrames = Arc<Mutex<HashMap<String, Ingress>>>;
 type ReceivedOrder = Arc<Mutex<Vec<Ingress>>>;
@@ -551,7 +558,7 @@ async fn acknowledgment_timeout_keeps_capture_writing_and_recovery_drains_withou
         )
         .await
     }));
-    let segment = spool.join("000000000000.ndjson");
+    let segment = spool.join("000000000000.stream");
     wait_for(&mut running, || {
         std::fs::metadata(&segment).is_ok_and(|file| file.len() > 0)
     })
@@ -569,7 +576,7 @@ async fn acknowledgment_timeout_keeps_capture_writing_and_recovery_drains_withou
     }
     std::fs::write(spool.join("finished"), b"").unwrap();
     wait_for(&mut running, || spool.join("paused").exists()).await;
-    let captured = std::fs::read_to_string(&segment).unwrap().lines().count();
+    let captured = captured_records(&spool).len();
     let captured_bytes = std::fs::metadata(&segment).unwrap().len();
     let report = positions.parent().unwrap().join("health.json");
     wait_for(&mut running, || {
@@ -612,12 +619,14 @@ async fn acknowledgment_timeout_keeps_capture_writing_and_recovery_drains_withou
 }
 
 #[devkit::test(multi_thread)]
-async fn unavailable_connection_does_not_delay_capture_start() {
+async fn a_failed_writer_and_unavailable_connection_do_not_stop_its_peer() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("nats://{}", listener.local_addr().unwrap());
     drop(listener);
     let dir = tempfile::tempdir().unwrap();
     let spool = dir.path().join("spool");
+    let broken = dir.path().join("broken");
+    let (_, other) = binding("hyprland", &broken, "other", Value::Null).unwrap();
     let (_, binding) = binding("hyprland", &spool, "synthetic", Value::Null).unwrap();
     let store = Store::open(&dir.path().join("store")).unwrap();
     run_bindings(
@@ -632,19 +641,14 @@ async fn unavailable_connection_does_not_delay_capture_start() {
         },
         &store,
         &dir.path().join("positions"),
-        vec![(&SYNTHETIC, binding)],
+        vec![(&BROKEN_SPOOL, other), (&SYNTHETIC, binding)],
         Duration::from_millis(20),
         Some(Instant::now() + Duration::from_secs(2)),
     )
     .await
     .unwrap();
-    assert!(
-        std::fs::read_to_string(spool.join("000000000000.ndjson"))
-            .unwrap()
-            .lines()
-            .count()
-            >= 5
-    );
+    assert!(broken.is_file());
+    assert!(captured_records(&spool).len() >= 5);
 }
 
 #[devkit::test]
@@ -700,13 +704,15 @@ async fn a_source_failure_restarts_capture_while_the_bus_is_unavailable() {
     )
     .await
     .unwrap();
-    assert!(
-        std::fs::read_to_string(spool.join("000000000000.ndjson"))
-            .unwrap()
-            .lines()
-            .count()
-            >= 5
-    );
+    use sinex_source_core::drivers::live_stream::segments;
+    let captured = segments(&spool)
+        .unwrap()
+        .into_iter()
+        .flat_map(|index| segment_records(&spool, index).unwrap())
+        .map(|record| record.unwrap())
+        .collect::<Vec<_>>();
+    assert!(captured.len() >= 5);
+    assert_eq!(spooled_gaps(&spool).len(), 1);
 }
 
 static BROKEN_SPOOL: InputFormat = InputFormat {
@@ -719,7 +725,7 @@ static BROKEN_SPOOL: InputFormat = InputFormat {
 };
 
 #[devkit::test(multi_thread)]
-async fn an_unwritable_spool_is_a_local_fault_that_ends_the_session() {
+async fn a_dedicated_producer_reports_its_only_writer_failing() {
     let dir = tempfile::tempdir().unwrap();
     let spool = dir.path().join("spool");
     let (_, binding) = binding("hyprland", &spool, "synthetic", Value::Null).unwrap();
@@ -753,6 +759,107 @@ static PAUSED: InputFormat = InputFormat {
 };
 
 #[devkit::test(multi_thread)]
+async fn a_missing_segment_pauses_only_its_publisher_and_keeps_capturing() {
+    let nats = devkit::nats::test_nats().unwrap();
+    let subjects = Subjects::new(nats.prefix());
+    let (_available, availability) = tokio::sync::watch::channel(true);
+    let (_, order, ingress) =
+        fake_ingress(nats.url(), &subjects, availability, Arc::default()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let spool = dir.path().join("broken");
+    std::fs::create_dir(&spool).unwrap();
+    std::fs::write(spool.join("000000000001.ndjson"), b"").unwrap();
+    let (_, broken) = binding("hyprland", &spool, "broken", Value::Null).unwrap();
+    let (_, healthy) = binding(
+        "hyprland",
+        &dir.path().join("healthy"),
+        "healthy",
+        Value::Null,
+    )
+    .unwrap();
+    let positions = dir.path().join("positions");
+    let name = broken.name.clone();
+    let cursor =
+        serde_json::to_value(sinex_source_core::drivers::live_stream::Cursor::default()).unwrap();
+    Position {
+        cursor: cursor.clone(),
+        ..Default::default()
+    }
+    .save(&positions, &name)
+    .unwrap();
+    let store = Store::open(&dir.path().join("store")).unwrap();
+    let state = positions.clone();
+    let mut running = Running(tokio::spawn(async move {
+        run_bindings(
+            Connection {
+                url: nats.url().into(),
+                password_file: None,
+                subjects,
+                producer: "synthetic".into(),
+                upload: false,
+                ack_wait: sinex_source_core::drivers::producer::ACK_WAIT,
+                retry: TEST_RETRY,
+            },
+            &store,
+            &state,
+            vec![(&SYNTHETIC, broken), (&SYNTHETIC, healthy)],
+            Duration::from_millis(20),
+            None,
+        )
+        .await
+    }));
+    let report = dir.path().join("health.json");
+    wait_for(&mut running, || {
+        std::fs::read(&report)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .is_some_and(|health| {
+                let row = &health["spools"][0];
+                row["binding"] == name
+                    && row["error"].as_str().is_some_and(|reason| {
+                        reason.contains("spool segment 0 is missing")
+                            && reason.contains(spool.to_str().unwrap())
+                    })
+            })
+    })
+    .await;
+    // The failed binding still captures and its peer still publishes.
+    let before = order.lock().unwrap().len();
+    let captured = segment_records(&spool, 2).map_or(0, Iterator::count);
+    wait_for(&mut running, || {
+        segment_records(&spool, 2).is_ok_and(|records| records.count() > captured)
+            && order.lock().unwrap().iter().skip(before).any(|frame| {
+                matches!(frame, Ingress::Material { material, .. } if material.input.host == "healthy")
+            })
+    })
+    .await;
+    assert_eq!(Position::load(&positions, &name).unwrap().cursor, cursor);
+    assert!(spool.join("000000000001.ndjson").exists());
+    // Restore the missing prefix while both captures keep running. The
+    // publisher must drain the backlog and retire its own error notice.
+    std::fs::write(spool.join("000000000000.ndjson"), b"").unwrap();
+    wait_for(&mut running, || {
+        order.lock().unwrap().iter().any(|frame| {
+            matches!(frame, Ingress::Material { material, .. } if material.input.host == "broken")
+        }) && std::fs::read(&report)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .is_some_and(|health| {
+                let row = &health["spools"][0];
+                row["binding"] == name && row["error"].is_null()
+            })
+    })
+    .await;
+    assert_eq!(
+        Position::load(&positions, &name).unwrap().cursor["segment"],
+        2
+    );
+    running.0.abort();
+    assert!((&mut running.0).await.unwrap_err().is_cancelled());
+    ingress.abort();
+}
+
+#[devkit::test(multi_thread)]
 async fn backlogged_bindings_publish_materials_in_alternating_order() {
     let nats = devkit::nats::test_nats().unwrap();
     let subjects = Subjects::new(nats.prefix());
@@ -775,7 +882,7 @@ async fn backlogged_bindings_publish_materials_in_alternating_order() {
             writer
                 .append(
                     sinex_model::Timestamp::now(),
-                    format!("workspacev2>>{count},synthetic").as_bytes(),
+                    format!("workspacev2>>{count},synthetic\n").as_bytes(),
                 )
                 .unwrap();
         }
@@ -959,7 +1066,7 @@ async fn capture_recovers_when_nats_returns(initially_unavailable: bool) {
         )
         .await
     }));
-    let segment = spool.join("000000000000.ndjson");
+    let segment = spool.join("000000000000.stream");
     let mut saved_acks = Vec::new();
     let mut interrupted = None;
     let mut held_recipient = None;
@@ -1035,14 +1142,7 @@ async fn capture_recovers_when_nats_returns(initially_unavailable: bool) {
     } else {
         wait_for(&mut running, || spool.join("paused").exists()).await;
     }
-    let captured: std::collections::HashSet<_> = std::fs::read_to_string(&segment)
-        .unwrap()
-        .lines()
-        .map(|line| {
-            let frame: Value = serde_json::from_str(line).unwrap();
-            frame["line"].as_str().unwrap().to_owned()
-        })
-        .collect();
+    let captured: std::collections::HashSet<_> = captured_records(&spool).into_iter().collect();
     let report = dir.path().join("health.json");
     let backlogged = || {
         std::fs::read(&report)
@@ -1222,8 +1322,8 @@ async fn a_connect_refusal_is_reported_once_while_capture_continues() {
             .is_some_and(|health| {
                 health["spools"][0]["state"] == "error: producer bytes cannot be stored sealed"
             })
-            && std::fs::read_to_string(spool.join("000000000000.ndjson"))
-                .is_ok_and(|contents| contents.lines().count() >= 10)
+            && segment_records(&spool, 0)
+                .is_ok_and(|records| records.take(10).filter_map(Result::ok).count() == 10)
     })
     .await;
     std::fs::write(spool.join("finished"), b"").unwrap();
@@ -1231,8 +1331,8 @@ async fn a_connect_refusal_is_reported_once_while_capture_continues() {
         spool.join("paused").exists()
     })
     .await;
-    let segment = spool.join("000000000000.ndjson");
-    let captured = std::fs::read_to_string(&segment).unwrap().lines().count() as u64;
+    let segment = spool.join("000000000000.stream");
+    let captured = captured_records(&spool).len() as u64;
     let bytes = std::fs::metadata(&segment).unwrap().len();
     assert!(captured >= 10);
     wait_for_daemon(&mut running, &mut responder, || {
@@ -1329,8 +1429,8 @@ async fn a_configuration_refusal_reconnects_and_recovers_the_saved_batch() {
     .await;
     std::fs::write(spool.join("finished"), b"").unwrap();
     wait_for_daemon(&mut running, &mut ingress, || spool.join("paused").exists()).await;
-    let segment = spool.join("000000000000.ndjson");
-    let captured = std::fs::read_to_string(&segment).unwrap().lines().count();
+    let segment = spool.join("000000000000.stream");
+    let captured = captured_records(&spool).len();
     let captured_bytes = std::fs::metadata(&segment).unwrap().len();
     assert!(captured > 0);
     // A zero health sample can predate capture. First require the saved
@@ -1441,6 +1541,52 @@ fn a_failed_spool_directory_names_the_binding_and_path() {
 }
 
 #[devkit::test]
+fn discovery_retries_only_the_binding_that_failed_to_start() {
+    let root = tempfile::tempdir().unwrap();
+    let spool = root.path().join("blocked");
+    std::fs::write(&spool, b"synthetic blocker").unwrap();
+    let (_, blocked) = binding("hyprland", &spool, "blocked", Value::Null).unwrap();
+    let (_, healthy) = binding(
+        "hyprland",
+        &root.path().join("healthy"),
+        "healthy",
+        Value::Null,
+    )
+    .unwrap();
+    let (failed, _failures) = tokio::sync::mpsc::unbounded_channel();
+    let mut captures = Captures::default();
+    let discover = |captures: &mut Captures| {
+        extend(
+            captures,
+            CapturePlan {
+                bindings: vec![(&PAUSED, blocked.clone()), (&PAUSED, healthy.clone())],
+                ..Default::default()
+            },
+            &root.path().join("positions"),
+            &failed,
+            &DiscoveryContext::default(),
+            TEST_RETRY,
+        )
+        .unwrap()
+    };
+    assert!(discover(&mut captures));
+    assert_eq!(captures.lives.len(), 1);
+    let original = captures.lives[0].capture.stop.clone();
+    let planned = captures.monitored();
+    assert_eq!(planned.len(), 2);
+    assert_eq!(planned[1].0.name, blocked.name);
+    assert!(planned[1].1.lock().unwrap().error.is_some());
+    assert!(!discover(&mut captures));
+    std::fs::remove_file(&spool).unwrap();
+    assert!(discover(&mut captures));
+    assert!(captures.inactive.is_empty());
+    assert_eq!(captures.lives.len(), 2);
+    assert!(!original.stopped());
+    drop(captures);
+    assert!(original.stopped());
+}
+
+#[devkit::test]
 fn redeclaration_uses_the_reconfigured_sources_and_privacy_class() {
     let root = tempfile::tempdir().unwrap();
     let context = DiscoveryContext {
@@ -1464,10 +1610,10 @@ fn redeclaration_uses_the_reconfigured_sources_and_privacy_class() {
     .unwrap();
     let positions = root.path().join("positions");
     let (failed, _failures) = tokio::sync::mpsc::unbounded_channel();
-    let mut lives = Vec::new();
+    let mut captures = Captures::default();
     assert!(
         extend(
-            &mut lives,
+            &mut captures,
             CapturePlan {
                 bindings: vec![(session, integration.clone()), (other, synthetic.clone())],
                 ..Default::default()
@@ -1483,7 +1629,7 @@ fn redeclaration_uses_the_reconfigured_sources_and_privacy_class() {
         declaration(lives.iter().map(|live| live.source.as_ref()), &context).unwrap()
     };
     assert!(
-        hello(&lives)
+        hello(&captures.lives)
             .event_types
             .iter()
             .any(|kind| kind.kind.name == "window.focused"
@@ -1492,7 +1638,7 @@ fn redeclaration_uses_the_reconfigured_sources_and_privacy_class() {
     integration.settings.class = Some(sinex_model::Class::Sealed);
     assert!(
         extend(
-            &mut lives,
+            &mut captures,
             CapturePlan {
                 bindings: vec![(session, integration)],
                 exclude: [synthetic.source].into(),
@@ -1505,7 +1651,7 @@ fn redeclaration_uses_the_reconfigured_sources_and_privacy_class() {
         )
         .unwrap()
     );
-    let updated = hello(&lives);
+    let updated = hello(&captures.lives);
     assert_eq!(updated.class, sinex_model::Class::Sealed);
     assert_eq!(
         updated
@@ -1572,6 +1718,33 @@ fn streams_a_plan_cannot_run_are_marked_until_they_run_or_leave_the_plan() {
 }
 
 #[devkit::test]
+fn a_refused_capture_leaves_the_writers_watch_mark_in_place() {
+    use sinex_source_core::drivers::live_stream::{Rotation, SpoolWriter};
+    use std::os::unix::fs::MetadataExt;
+    let spool = tempfile::tempdir().unwrap();
+    let (_, input) = binding("journald", spool.path(), "host", Value::Null).unwrap();
+    let mut writer = SpoolWriter::open_unwatched(spool.path(), Rotation::default()).unwrap();
+    writer.watching().unwrap();
+    let mark = spool.path().join("unable.json");
+    let inode = mark.metadata().unwrap().ino();
+    let error = capture_once(
+        CaptureMode::Supervised,
+        false,
+        |input, _, _| {
+            SpoolWriter::open(&input.input, Rotation::default())
+                .map(|_| 0)
+                .map_err(|e| e.to_string())
+        },
+        &input,
+        &DiscoveryContext::default(),
+        &CaptureStop::new(None),
+    )
+    .unwrap_err();
+    assert!(error.contains("another writer or drain"), "{error}");
+    assert_eq!(mark.metadata().unwrap().ino(), inode);
+}
+
+#[devkit::test]
 fn consecutive_finite_captures_do_not_report_an_outage() {
     use sinex_source_core::drivers::live_stream::{Rotation, SpoolWriter, segments};
     let spool = tempfile::tempdir().unwrap();
@@ -1605,11 +1778,9 @@ fn consecutive_finite_captures_do_not_report_an_outage() {
     let indices = segments(spool.path()).unwrap();
     assert_eq!(indices.len(), 2);
     for index in indices {
-        let content =
-            std::fs::read_to_string(spool.path().join(format!("{index:012}.ndjson"))).unwrap();
-        assert_eq!(content.lines().count(), 1);
-        let record: serde_json::Value = serde_json::from_str(&content).unwrap();
-        assert_eq!(record["line"], "finite");
+        let mut records = segment_records(spool.path(), index).unwrap();
+        assert_eq!(records.next().unwrap().unwrap().bytes, b"finite");
+        assert!(records.next().is_none());
     }
 }
 
@@ -1621,8 +1792,10 @@ fn spooled_gaps(
     segments(spool)
         .unwrap()
         .into_iter()
-        .flat_map(|index| {
-            let text = std::fs::read(spool.join(format!("{index:012}.ndjson"))).unwrap();
+        .map(|index| spool.join(format!("{index:012}.ndjson")))
+        .filter(|path| path.try_exists().unwrap())
+        .flat_map(|path| {
+            let text = std::fs::read(path).unwrap();
             text.split(|b| *b == b'\n')
                 .filter_map(|line| spooled_gap(line, "example.stream"))
                 .map(|gap| {

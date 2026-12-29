@@ -17,7 +17,7 @@ The flake provides the packages (`sinexd`, `sinexctl`, `sinex-schema`, `sinex-se
 `services.sinex` runs the daemon and its stores on the main host:
 
 - **PostgreSQL with TimescaleDB**, its cluster initialized with data checksums, and a setup unit (`sinex-db-setup`, `sinexd admin prepare-database`) that adds the extensions and the roles: the writer, the API, and the SQL reader role of [admission.md](admission.md#read-models). Preparation also takes public execution of `set_config` away, so public SQL running as the reader cannot change its grants or role; schema application and daemon startup refuse a database whose boundary is not prepared. The setup unit reruns before the daemon whenever the package changes.
-- **NATS with JetStream** for the ingress and the confirmed stream, with one credential per producer identity and per registered outside consumer ([producers.md](producers.md#producer-identity-and-credentials)). No secret appears in the NATS configuration or in a process's arguments.
+- **NATS with JetStream** for the ingress and the confirmed stream, with one credential per producer identity and per registered outside consumer ([producers.md](producers.md#producer-identity-and-credentials)). No secret appears in the NATS configuration or in a process's arguments. By default allow 8 GiB per stream for [confirmed deliveries](producers.md#retention) in addition to ingress and broker overhead. When applying the limit to a larger stream, the broker discards the oldest deliveries. If an update times out, inspect the broker's current limits before retrying. Perform any planned purge with the publisher and consumers stopped. Retain the newest completion marker at a fully published head and restart readers from snapshots.
 - **`sinexd`**, capturing every source whose input exists ([capture by default](sources.md#capture-by-default)). The per-source options are the source's typed settings and its exclusions, generated from the one source declaration in Rust, so what is captured is configuration, not database state. Inputs must be readable by the daemon's user.
 - **Capture units** for streams the daemon does not read itself (journald through `sinex-capture`).
 - **A capture-only node** for another host: `sinex-capture` with its own spool, sending to the main host's ingress with its own producer identity ([hosts and placement](#hosts-and-placement)).
@@ -72,6 +72,16 @@ after crash recovery. Query text, raw plans, client responses and tokens
 stay in the lab. Keep measurements private. A successful rehearsal covers
 the daemon and client protocol only. Producer state changes still require
 the drain and transition described above.
+
+The `deployed_state_samples` tests read synthetic positions and pending
+frames with the saved field names, including a failed byte range, a
+binary capture across segment rotation and a pending window focus. Keep
+these inputs independent of the current type definitions. Before a
+producer switch, rehearse the candidate on the corresponding isolated
+producer state at the same cut. Check the first unacknowledged frame,
+the next record and its material link, and the first new capture after
+restart. Synthetic examples cannot establish which bytes an installed
+producer still needs.
 
 ### PostgreSQL tuning
 
@@ -185,6 +195,7 @@ One configurable day boundary per deployment, used by every day- and hour-grain 
 
 `status` reports the daemon's stored progress, its consumer rates and each source's computed state; `status --offline` reads stored state without the daemon, `status --verify` checks it, and `status --line` is the bar form. The [status view](interfaces.md#the-status-view) owns its fields. Offline status and `doctor` read sources through the same query relation as public queries, so the three agree.
 
+- **Derivation costs.** The [telemetry query](query.md#derivation-costs) reports keys computed, inputs read, outputs committed and seconds spent reading, computing and writing in each interval.
 - **A backlog is not a failure.** A search backlog or failures recorded in the last 24 hours are informational doctor results.
 - **After moving an input**, a source row can stay stalled from the retired path's missing outcome while the new path already produces records, and an empty list of reader failures only says no reader is failing now. Reading a record from the new binding verifies capture there.
 - **Located contents are checked on request.** Doctor reports the number of located contents with no available recorded path on this machine ([held and located files](materials.md#held-and-located-files)); ordinary status does not inspect these files, and the count does not verify external hashes.

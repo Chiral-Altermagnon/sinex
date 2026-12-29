@@ -446,3 +446,162 @@ async fn a_snapshot_start_follows_its_last_stream_message_and_refuses_an_erased_
         ConfirmedConsumerReply::SnapshotRequired { .. }
     ));
 }
+
+/// Apply the publisher's new byte limit to a populated stream. A snapshot
+/// covers the database even when only the tail of a commit still fits.
+#[devkit::test]
+async fn shrinking_a_populated_stream_requires_a_fresh_snapshot(db: devkit::pg::TestDatabase) {
+    const WINDOW: i64 = 1024;
+    let (h, _, admitted) = setup(db, 24, sinex_model::Class::Open).await;
+    let js = crate::publisher::context(h.client.clone());
+    let mut conn = PgConnection::connect(&h.url).await.unwrap();
+    let snapshot_start = |reply| {
+        let SnapshotReply::Page {
+            events,
+            next: SnapshotNext::Complete { complete },
+        } = reply
+        else {
+            panic!("expected one complete snapshot")
+        };
+        assert_eq!(ids(&events), admitted);
+        consumer(
+            complete.position,
+            Some(SnapshotStart {
+                stream_instance: complete.stream_instance,
+                last: complete.last,
+            }),
+            false,
+        )
+    };
+    js.publish(
+        h.subjects.confirmed_control(),
+        serde_json::to_vec(&Confirmed::PositionComplete { commit_seq: 0 })
+            .unwrap()
+            .into(),
+    )
+    .await
+    .unwrap()
+    .await
+    .unwrap();
+    let old = snapshot_start(page(&h, "synthetic", None).await);
+    crate::publisher::publish_pending(&mut conn, &js, &h.subjects)
+        .await
+        .unwrap();
+    let stream = js.get_stream(h.subjects.confirmed_stream()).await.unwrap();
+    let before = &stream.cached_info().state;
+    assert!(before.bytes > WINDOW as u64);
+    assert!(matches!(
+        h.requests
+            .confirmed_consumer("synthetic", &consumer(0, None, false))
+            .await,
+        ConfirmedConsumerReply::Provisioned { .. }
+    ));
+    let mut session = crate::publisher::Session::open(&mut conn, &js, &h.subjects, WINDOW)
+        .await
+        .unwrap();
+    let shrunk = js.get_stream(h.subjects.confirmed_stream()).await.unwrap();
+    let after = &shrunk.cached_info().state;
+    assert_eq!(
+        crate::publisher::stream_instance(&shrunk),
+        crate::publisher::stream_instance(&stream)
+    );
+    assert!(after.bytes <= WINDOW as u64);
+    assert!(after.first_sequence > before.first_sequence);
+    assert_eq!(after.last_sequence, before.last_sequence);
+    assert!(after.messages > 0);
+    assert_eq!(
+        after.messages,
+        after.last_sequence - after.first_sequence + 1
+    );
+    shrunk.get_raw_message(after.first_sequence).await.unwrap();
+    assert_eq!(
+        shrunk
+            .get_raw_message(after.first_sequence - 1)
+            .await
+            .unwrap_err()
+            .kind(),
+        jetstream::stream::RawMessageErrorKind::NoMessageFound
+    );
+    assert_eq!(
+        session
+            .publish(&mut conn, &js, &h.subjects, |_| {})
+            .await
+            .unwrap(),
+        crate::publisher::Published::default()
+    );
+    for request in [consumer(0, None, false), old] {
+        assert!(matches!(
+            h.requests.confirmed_consumer("synthetic", &request).await,
+            ConfirmedConsumerReply::SnapshotRequired { .. }
+        ));
+    }
+    let fresh = snapshot_start(page(&h, "synthetic", None).await);
+    let last = fresh.start.as_ref().unwrap().last.as_ref().unwrap();
+    assert_eq!(last.sequence, after.last_sequence);
+    assert!(matches!(
+        h.requests.confirmed_consumer("synthetic", &fresh).await,
+        ConfirmedConsumerReply::Provisioned { .. }
+    ));
+}
+
+#[devkit::test]
+async fn snapshots_resume_after_a_complete_purge_without_a_new_commit(
+    db: devkit::pg::TestDatabase,
+) {
+    let (h, _, _) = setup(db, 1, sinex_model::Class::Open).await;
+    let js = crate::publisher::context(h.client.clone());
+    let mut conn = PgConnection::connect(&h.url).await.unwrap();
+    crate::publisher::publish_pending(&mut conn, &js, &h.subjects)
+        .await
+        .unwrap();
+    let stream = js.get_stream(h.subjects.confirmed_stream()).await.unwrap();
+    let before = stream.cached_info().state.last_sequence;
+    assert!(before > 0);
+    stream.purge().await.unwrap();
+    crate::publisher::publish_pending(&mut conn, &js, &h.subjects)
+        .await
+        .unwrap();
+    let subject = h.subjects.confirmed_event("open", "synthetic.message");
+    let removed = js
+        .publish(subject.clone(), "removed".into())
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+    stream.purge().filter(subject).await.unwrap();
+    // Reopening across a hole at the tail must find the held marker. A
+    // subject purge does not roll back JetStream's sequence counter.
+    assert_eq!(
+        crate::publisher::publish_pending(&mut conn, &js, &h.subjects)
+            .await
+            .unwrap(),
+        crate::publisher::Published::default()
+    );
+    let SnapshotReply::Page {
+        next: SnapshotNext::Complete { complete },
+        ..
+    } = page(&h, "synthetic", None).await
+    else {
+        panic!("expected a complete snapshot")
+    };
+    let last = complete.last.unwrap();
+    assert!(before < last.sequence && last.sequence < removed.sequence);
+    let held = stream.get_raw_message(last.sequence).await.unwrap();
+    assert!(
+        matches!(serde_json::from_slice::<Confirmed>(&held.payload).unwrap(),
+        Confirmed::PositionComplete { commit_seq } if commit_seq == complete.position)
+    );
+    let start = SnapshotStart {
+        stream_instance: complete.stream_instance,
+        last: Some(last),
+    };
+    assert!(matches!(
+        h.requests
+            .confirmed_consumer(
+                "synthetic",
+                &consumer(complete.position, Some(start), false)
+            )
+            .await,
+        ConfirmedConsumerReply::Provisioned { .. }
+    ));
+}

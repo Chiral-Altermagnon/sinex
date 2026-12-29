@@ -48,12 +48,15 @@ fn manifest_of(dir: &Path) -> sinex_model::Manifest {
     }
 }
 
-fn run_case(parser: &str, dir: &Path) -> Value {
+fn run_case(
+    parser: &str,
+    dir: &Path,
+    manifest: &sinex_model::Manifest,
+) -> (Value, sinex_model::Accounting) {
     let binding = sinex_sources::sources::binding_for_parser(parser, HOST)
         .unwrap_or_else(|| panic!("no source reads with parser {parser}"));
     let source = sinex_sources::sources::source_for(&binding).expect("source");
     let bytes = std::fs::read(dir.join("input")).expect("case input");
-    let manifest = manifest_of(dir);
     let (records, _covered) = source.spec().framer.frame(&bytes);
     struct Fragmented<R>(R);
     impl<R: std::io::Read> std::io::Read for Fragmented<R> {
@@ -84,15 +87,164 @@ fn run_case(parser: &str, dir: &Path) -> Value {
             carry: Value::Null,
             reading_order: &order,
             limits: Limits::default(),
-            manifest: &manifest,
+            manifest,
         })
         .expect("drain");
-    Value::Array(
-        chunks
-            .iter()
-            .flat_map(|c| c.outcomes.iter().map(render))
-            .collect(),
+    let mut totals = sinex_model::Accounting {
+        framed: records.len() as u64,
+        ..Default::default()
+    };
+    for chunk in &chunks {
+        totals.records(&chunk.outcomes);
+        totals.readings += chunk.events as u64;
+    }
+    (
+        Value::Array(
+            chunks
+                .iter()
+                .flat_map(|c| c.outcomes.iter().map(render))
+                .collect(),
+        ),
+        totals,
     )
+}
+
+// JSON groups repeated values by name. Export writes one field per value
+// and uses a length prefix for multiline text as well as binary data.
+fn journal_export(line: &str) -> Vec<u8> {
+    let mut entry = Vec::new();
+    if !line.is_empty() {
+        let fields: serde_json::Map<String, Value> = serde_json::from_str(line).unwrap();
+        for (name, value) in fields {
+            let values = match value {
+                Value::Array(items) if !items.iter().all(Value::is_u64) => items,
+                one => vec![one],
+            };
+            for value in values {
+                let bytes: Vec<u8> = match value {
+                    Value::String(text) => text.into_bytes(),
+                    bytes => serde_json::from_value(bytes).unwrap(),
+                };
+                entry.extend(name.as_bytes());
+                if std::str::from_utf8(&bytes)
+                    .is_ok_and(|s| s.chars().all(|c| c == '\t' || !c.is_control()))
+                {
+                    entry.push(b'=');
+                } else {
+                    entry.push(b'\n');
+                    entry.extend((bytes.len() as u64).to_le_bytes());
+                }
+                entry.extend(bytes);
+                entry.push(b'\n');
+            }
+        }
+    }
+    entry.push(b'\n');
+    entry
+}
+
+#[devkit::test]
+fn journal_fixture_frames_each_occurrence_including_embedded_line_breaks() {
+    let row = json!({"FIELD":["a\tb", "x\n\ny", [0,255], [3,0]]});
+    assert_eq!(
+        journal_export(&row.to_string()),
+        b"FIELD=a\tb\nFIELD\n\x04\0\0\0\0\0\0\0x\n\ny\nFIELD\n\x02\0\0\0\0\0\0\0\0\xff\nFIELD\n\x02\0\0\0\0\0\0\0\x03\0\n\n"
+    );
+}
+
+#[devkit::test]
+fn native_capture_preserves_the_golden_readings_at_their_new_byte_offsets() {
+    use sinex_source_core::Reader;
+    use sinex_source_core::drivers::live_stream::{LiveStream, SpoolWriter};
+    for parser in ["journald-json", "hyprland-socket2"] {
+        let binding = sinex_sources::sources::binding_for_parser(parser, HOST).unwrap();
+        let source = sinex_sources::sources::source_for(&binding).unwrap();
+        for case in entries(&cases_root().join(parser)).unwrap() {
+            let dir = case.path();
+            let spool = tempfile::tempdir().unwrap();
+            let mut writer = SpoolWriter::open(spool.path(), Default::default()).unwrap();
+            let mut expected: Vec<Value> =
+                serde_json::from_slice(&std::fs::read(dir.join("expected.json")).unwrap()).unwrap();
+            // The authored examples omit host metadata. Compare both encodings
+            // with the capture host present and no session identifier.
+            let mut manifest = manifest_of(&dir);
+            manifest.details.insert("host".into(), json!(HOST));
+            for record in &mut expected {
+                for event in record["events"].as_array_mut().unwrap() {
+                    if matches!(
+                        event["type"].as_str(),
+                        Some("window.focused" | "workspace.switched")
+                    ) {
+                        event["payload"]["host"] = json!(HOST);
+                        event["payload"]["scope"] = json!(r#"["golden-host",null]"#);
+                    }
+                }
+            }
+            let (wrapped, _) = run_case(parser, &dir, &manifest);
+            assert_eq!(wrapped.as_array().unwrap(), &expected, "{}", dir.display());
+            // This synthetic JSON fixture spells printable ASCII as byte
+            // values. Journal export has no memory of that JSON encoding.
+            if dir.ends_with("journald-json/byte-array-field") {
+                let field = &mut expected[0]["events"][0]["payload"]["fields"]["CUSTOM_FIELD"];
+                assert_eq!(*field, json!([104, 101, 108, 108, 111]));
+                *field = json!("hello");
+            }
+            let mut offset = 0;
+            for (i, row) in std::fs::read_to_string(dir.join("input"))
+                .unwrap()
+                .lines()
+                .enumerate()
+            {
+                let record: Value = serde_json::from_str(row).unwrap();
+                let ns = record["received_ns"].as_str().unwrap().parse().unwrap();
+                let line = record["line"].as_str().unwrap();
+                let bytes = if parser == "journald-json" {
+                    journal_export(line)
+                } else {
+                    format!("{line}\n").into_bytes()
+                };
+                expected[i]["record_offset"] = json!(offset);
+                writer
+                    .append(sinex_model::Timestamp::from_unix_ns(ns).unwrap(), &bytes)
+                    .unwrap();
+                offset += bytes.len();
+            }
+            writer.sync().unwrap();
+            let input = sinex_model::InputRef {
+                kind: "stream".into(),
+                locator: parser.into(),
+                host: HOST.into(),
+            };
+            let material = LiveStream::new(spool.path().to_owned(), input)
+                .poll(&Value::Null)
+                .unwrap()
+                .material
+                .unwrap();
+            assert_eq!(material.manifest.detail("host"), manifest.detail("host"));
+            assert_eq!(
+                material.manifest.detail("session"),
+                manifest.detail("session")
+            );
+            let chunks = source
+                .drain(DrainInput {
+                    source: source.spec().name,
+                    class: source.spec().class,
+                    material: material.id,
+                    bytes: material.record_bytes(),
+                    records: &material.records,
+                    carry: Value::Null,
+                    reading_order: &|at| ReadingOrder(at as i64),
+                    limits: Limits::default(),
+                    manifest: &material.manifest,
+                })
+                .unwrap();
+            let got: Vec<_> = chunks
+                .iter()
+                .flat_map(|c| c.outcomes.iter().map(render))
+                .collect();
+            assert_eq!(got, expected, "{}", dir.display());
+        }
+    }
 }
 
 #[devkit::test]
@@ -118,7 +270,7 @@ fn golden_cases() {
                     ));
                 }
             }
-            let got = run_case(&name, &dir);
+            let (got, totals) = run_case(&name, &dir, &manifest_of(&dir));
             let expected_path = dir.join("expected.json");
             if bless {
                 let text = serde_json::to_string_pretty(&got).unwrap() + "\n";
@@ -130,6 +282,32 @@ fn golden_cases() {
                     .unwrap_or_else(|_| panic!("{} has no expected.json", dir.display())),
             )
             .unwrap();
+            // The authored ledger distinguishes a record making two
+            // readings from two records, and a header from a failed read.
+            let records = expected.as_array().unwrap();
+            let counts = records
+                .iter()
+                .filter_map(|row| row["events"].as_array().map(Vec::len));
+            let read = counts.clone().filter(|n| *n > 0).count();
+            let headers = counts.clone().filter(|n| *n == 0).count();
+            assert_eq!(
+                (
+                    totals.framed,
+                    totals.read,
+                    totals.headers,
+                    totals.failures,
+                    totals.readings
+                ),
+                (
+                    records.len() as u64,
+                    read as u64,
+                    headers as u64,
+                    (records.len() - read - headers) as u64,
+                    counts.sum::<usize>() as u64
+                ),
+                "accounting: {}",
+                dir.display()
+            );
             if failure_kinds(&got, &expected) != expected {
                 failures.push(format!(
                     "{name}/{}: expected\n{}\ngot\n{}",

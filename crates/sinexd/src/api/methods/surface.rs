@@ -2,10 +2,10 @@
 //! the common table owns request metadata, schema validation and dispatch.
 use super::*;
 use command_surface::{Answer as SurfaceAnswer, Operation, OperationFuture, RequestContext};
-use sinex_commands::Status;
 use sqlx::Connection;
 use std::sync::Arc;
 
+mod commands;
 pub(crate) mod events;
 mod lifecycle;
 mod plan;
@@ -14,173 +14,32 @@ mod replay;
 mod wait;
 
 pub(crate) fn table(api: Api) -> command_surface::OperationTable {
-    let mut table =
-        command_surface::OperationTable::new(Arc::clone(sinex_commands::declarations()));
+    table_with(api, Arc::clone(sinex_commands::declarations()))
+}
+
+pub(crate) fn table_with(
+    api: Api,
+    declarations: Arc<command_surface::OperationDeclarations>,
+) -> command_surface::OperationTable {
+    let mut table = command_surface::OperationTable::new(declarations);
+    commands::bind(&mut table, &api);
     table
         .bind("replay_scope", replay::ReplayScope)
         .expect("replay scope binds a material selection");
     table
         .bind("snapshot", replay::Snapshot)
         .expect("snapshot binds a consumer cursor");
-    table
-        .bind("material_bytes", reads::MaterialBytes(api.clone()))
-        .expect("material bytes bind the range reader");
+    reads::bind(&mut table, &api);
     table
         .bind("lifecycle", lifecycle::Named(api.clone()))
         .expect("lifecycle binds a named selection");
     table
-        .bind("event_page", events::EventPage(api.clone()))
-        .expect("event page binds a list of IDs");
-    table
-        .bind("execution", events::Execution(api.clone()))
-        .expect("execution binds an exact UUID");
-    table
-        .bind("public_context", reads::PublicContext(api.clone()))
-        .expect("public context binds the policy read");
-    table
-        .bind("rows", RowsOperation(api.clone()))
+        .bind("rows", RowsOperation(api))
         .expect("rows binds its declared request and reply");
-    table
-        .bind("status", StatusOperation(api.clone()))
-        .expect("status binds its declared request and reply");
-    table
-        .bind("sql", SqlOperation(api.clone()))
-        .expect("SQL binds its typed request and page");
-    for fields in [false, true] {
-        table
-            .bind(
-                if fields { "fields" } else { "kinds" },
-                reads::KindsOperation {
-                    api: api.clone(),
-                    fields,
-                },
-            )
-            .expect("declaration reads bind their typed request");
-    }
-    table
-        .bind("saved", reads::SavedOperation(api.clone()))
-        .expect("saved questions bind their typed request");
-    table
-        .bind("complete", reads::CompleteOperation)
-        .expect("completion binds its typed request");
-    table
-        .bind("coverage", reads::CoverageOperation(api.clone()))
-        .expect("coverage binds its typed request");
-    table
-        .bind("discover", reads::DiscoverOperation(api))
-        .expect("discovery binds its typed request");
     table
         .check_bound()
         .expect("every declared operation has a handler");
     table
-}
-
-struct SqlOperation(Api);
-impl Operation for SqlOperation {
-    type Request = sinex_protocol::sql::Sql;
-    type Response = sinex_protocol::sql::SqlReply;
-    fn accepts_native_failure_code(&self, code: &str, kind: command_surface::FailureKind) -> bool {
-        sinex_store::failure::accepts_database_failure_code(code, kind)
-    }
-    fn execute(
-        &self,
-        request: Self::Request,
-        context: RequestContext,
-    ) -> OperationFuture<'_, SurfaceAnswer<Self::Response>> {
-        Box::pin(async move {
-            let Some(caller) = context.caller().identity::<Caller>().cloned() else {
-                return SurfaceAnswer::error(
-                    Error::refused("SQL needs an authenticated Sinex caller").failure(),
-                );
-            };
-            let api = self.0.clone();
-            let cursor = context.request().cursor.clone();
-            let remaining = context
-                .read_deadline()
-                .map(|deadline| deadline.saturating_duration_since(tokio::time::Instant::now()));
-            let result = crate::request_deadline::run("sql", remaining, async move {
-                api.sql(&caller, request.sql, request.page_size, cursor)
-                    .await
-            })
-            .await;
-            match result {
-                Ok(page) => {
-                    let mut answer = SurfaceAnswer::ok(page);
-                    answer
-                        .envelope
-                        .notes
-                        .push(sinex_protocol::DATA_NOTICE.into());
-                    if let Some(cursor) = answer.value().and_then(|page| page.page.cursor.clone()) {
-                        match read_continuation(
-                            &context,
-                            &context.request().arguments,
-                            Some(cursor),
-                        ) {
-                            Ok(request) => answer.envelope.next.push(command_surface::Next {
-                                label: "next".into(),
-                                request,
-                            }),
-                            Err(error) => return SurfaceAnswer::error(error.failure()),
-                        }
-                    }
-                    answer
-                }
-                Err(error) => SurfaceAnswer::error(error.failure()),
-            }
-        })
-    }
-}
-
-struct StatusOperation(Api);
-
-impl Operation for StatusOperation {
-    type Request = Status;
-    type Response = Value;
-
-    fn execute(
-        &self,
-        request: Status,
-        context: RequestContext,
-    ) -> OperationFuture<'_, SurfaceAnswer<Value>> {
-        Box::pin(async move {
-            let Some(caller) = context.caller().identity::<Caller>() else {
-                return SurfaceAnswer::error(command_surface::Failure::new(
-                    command_surface::FailureKind::Refused,
-                    "status needs an authenticated Sinex caller",
-                ));
-            };
-            let api = self.0.clone();
-            let caller = caller.clone();
-            let remaining = context
-                .read_deadline()
-                .map(|deadline| deadline.saturating_duration_since(tokio::time::Instant::now()));
-            // Database acquisition and statement cancellation use the same
-            // accepted deadline as the common operation context.
-            // Each part read is reported, so a timeout names the parts
-            // still being read rather than setup.
-            let progress = context.clone();
-            let report = move |stage: String, parts: u64| {
-                // The enclosing deadline owns cancellation. This callback only
-                // refreshes the diagnostic that the deadline will return.
-                progress.progress(stage, parts, None).ok();
-            };
-            let status = crate::request_deadline::run("status", remaining, async move {
-                api.status(&caller, request.brief, &report).await
-            })
-            .await;
-            match status {
-                Ok(status) => {
-                    let mut answer = SurfaceAnswer::ok(status);
-                    answer
-                        .envelope
-                        .notes
-                        .push(sinex_protocol::DATA_NOTICE.into());
-                    answer
-                }
-                Err(error) => SurfaceAnswer::error(error.failure()),
-            }
-        })
-    }
 }
 
 struct RowsOperation(Api);
@@ -202,16 +61,16 @@ impl Operation for RowsOperation {
             };
             let api = self.0.clone();
             let metadata = context.clone();
-            let remaining = context
-                .read_deadline()
-                .map(|deadline| deadline.saturating_duration_since(tokio::time::Instant::now()));
-            match crate::request_deadline::run("rows", remaining, async move {
+            match crate::request_deadline::run("rows", &context, async move {
                 api.rows(request, &caller, &metadata).await
             })
             .await
             {
                 Ok(answer) => answer,
-                Err(error) => SurfaceAnswer::error(error.failure()),
+                Err(error) => SurfaceAnswer::error(sinex_commands::request_failure(
+                    context.request(),
+                    error.failure(),
+                )),
             }
         })
     }
@@ -260,6 +119,7 @@ impl Api {
             .await
             .map_err(|error| Error::from(error).in_query(&text))?;
             return Ok(SurfaceAnswer::ok(RowsReply {
+                repeat: false,
                 population: None,
                 references: Vec::new(),
                 steps: vec![StepReport {
@@ -283,6 +143,7 @@ impl Api {
                 .ok_or_else(|| Error::bad_request("wait needs a query"))?;
             let end = self.wait_for_query(caller, query, timeout, read).await?;
             return Ok(SurfaceAnswer::ok(RowsReply {
+                repeat: false,
                 population: None,
                 references: vec![],
                 steps: vec![StepReport {
@@ -557,14 +418,10 @@ impl Api {
                                 caller,
                                 operation,
                                 index,
-                                metadata,
                             )
                             .await
                         }
-                        Step::Note(note) => {
-                            self.note_moment(note, caller, operation, index, metadata)
-                                .await
-                        }
+                        Step::Note(note) => self.note_moment(note, caller, operation, index).await,
                         Step::Read(_)
                         | Step::Recall(_)
                         | Step::Archive(_)
@@ -766,6 +623,7 @@ impl Api {
             .as_ref()
             .is_some_and(|page| page.table == sinex_query::Table::Sources.name());
         let mut reply = RowsReply {
+            repeat: accepted.as_ref().is_some_and(|request| request.repeat),
             population,
             references: event_ids
                 .into_iter()
@@ -884,6 +742,7 @@ async fn retained_write_reply(
         });
     }
     let mut answer = SurfaceAnswer::ok(RowsReply {
+        repeat: accepted.repeat,
         population: None,
         references: Vec::new(),
         steps: reports,

@@ -141,7 +141,8 @@ async fn an_unacknowledged_batch_is_resent_with_uploaded_bytes() {
     .await
     .unwrap()
     .upload_bytes(Store::open(&dir.join("store")).unwrap());
-    let position = producer.position("b", &state, &store).await.unwrap();
+    let (position, recovered) = producer.position("b", &state, &store).await.unwrap();
+    assert!(recovered);
     assert_eq!(position.cursor, json!({"segment": 7}));
     assert!(position.capture_failures.is_empty());
     assert!(UnacknowledgedFrames::load(&state, "b").unwrap().is_none());
@@ -178,20 +179,79 @@ async fn an_unacknowledged_batch_is_resent_with_uploaded_bytes() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// Writing a Position or UnacknowledgedFrames would also rename the sample
+/// when a field changes, hiding data lost through serde defaults.
 #[devkit::test]
-fn position_survives_a_restart() {
-    let dir = std::env::temp_dir().join(format!("sinex-pos-{}", uuid::Uuid::now_v7()));
-    assert!(Position::load(&dir, "hyprland@h").unwrap().cursor.is_null());
-    Position {
-        cursor: json!({"segment": 3}),
-        carry: json!(null),
-        capture_failures: Vec::new(),
-    }
-    .save(&dir, "hyprland@h")
+fn deployed_state_samples_read_as_current() {
+    use crate::drivers::{append_file, live_stream};
+    use sinex_model::{Class, Timestamp};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let binding = "hyprland@h";
+    assert!(Position::load(root, binding).unwrap().cursor.is_null());
+    let id = "018f0000-0000-7000-8000-000000000001";
+    let range = json!({"path": [97, 255], "offset": 3, "length": 9, "blob": "synthetic"});
+    let position = json!({
+        "cursor": {
+            "segment": 3, "part_base": 4, "last_material": id,
+            "inner": {"offset": 12, "size": 20, "mtime_ns": 10, "ctime_ns": 11,
+                "inode": 23, "looked_ns": 30, "window": "prefix", "material": id,
+                "part_index": 1, "through": 9}
+        },
+        "carry": {"pending":{"class":"editor", "title":"example", "received_ns":"17"},
+                  "titles":{"aa":"example"}},
+        "capture_failures": [{"ranges": [range], "reason": "unreadable"}]
+    });
+    store_state(&root.join("hyprland_h.json"), &position).unwrap();
+    let saved = Position::load(root, binding).unwrap();
+    assert_eq!(serde_json::to_value(&saved).unwrap(), position);
+    saved.save(root, binding).unwrap();
+    assert_eq!(Position::load(root, binding).unwrap().cursor, saved.cursor);
+    let cursor: live_stream::Cursor = serde_json::from_value(saved.cursor).unwrap();
+    assert_eq!(serde_json::to_value(&cursor).unwrap(), position["cursor"]);
+    let inner: append_file::Cursor = serde_json::from_value(cursor.inner).unwrap();
+    assert_eq!((inner.offset, inner.through, inner.part_index), (12, 9, 1));
+    assert_eq!(inner.material.unwrap().0.to_string(), id);
+
+    let mut next = position.clone();
+    next["cursor"]["inner"]["offset"] = json!(20);
+    next["carry"] = json!({"titles":{"aa":"updated"}});
+    let pending = json!({
+        "frames": [{"kind":"events", "frame":"synthetic/events",
+            "source":{"name":"desktop.hyprland","version":5},
+            "events":[{"kind":{"name":"window.focused","version":2},
+                "payload":{"title":"example"}, "location":{"material":id,"record_offset":12},
+                "output_index":1, "parents":[], "reading_order":7, "class":"guarded"}]}],
+        "position":next, "sources":[range], "records":1,
+        "mismatch":{"fingerprint":"seen", "reason":"different bytes", "attempts":2},
+        "skip_position":position, "refusal":"bytes", "reporting_failure":true
+    });
+    store_state(&root.join("hyprland_h.unacknowledged.json"), &pending).unwrap();
+    let batch = UnacknowledgedFrames::load(root, binding).unwrap().unwrap();
+    assert_eq!(serde_json::to_value(&batch).unwrap(), pending);
+    let [Ingress::Events { events, .. }] = batch.frames.as_slice() else {
+        panic!("one saved event frame");
+    };
+    assert_eq!(events[0].class, Class::Guarded);
+    assert_eq!(events[0].location.unwrap().record_offset, 12);
+    assert_eq!(batch.refusal, Some(FrameRefusal::Bytes));
+    assert!(batch.reporting_failure);
+    assert_eq!(batch.mismatch.unwrap().attempts, 2);
+    assert_eq!(batch.position.cursor["inner"]["offset"], 20);
+    assert_eq!(batch.skip_position.unwrap().cursor["inner"]["offset"], 12);
+
+    std::fs::write(
+        root.join("unable.json"),
+        br#"{"since":"1970-01-01T00:00:02Z","outage":"disconnected","reason":"socket closed"}"#,
+    )
     .unwrap();
     assert_eq!(
-        Position::load(&dir, "hyprland@h").unwrap().cursor,
-        json!({"segment": 3})
+        live_stream::stored_unable(root).unwrap().unwrap(),
+        live_stream::Unable {
+            since: Timestamp::from_unix_secs(2).unwrap(),
+            outage: live_stream::Outage::Disconnected,
+            reason: "socket closed".into(),
+        }
     );
 }
 
@@ -489,6 +549,7 @@ async fn a_recorded_invalid_frame_is_skipped_and_the_next_frame_is_sent() {
             .position("binding", &state, &store)
             .await
             .unwrap()
+            .0
             .cursor,
         json!({"segment":3})
     );
@@ -573,7 +634,8 @@ frame: "dependent".into(), events: vec![event(1)], failures: vec![] }],
         reporting_failure: false,
         sources: vec![CapturedRange { path: path.clone(), offset: 0, length: bytes.len() as u64, blob }], mismatch: None,
     }.save(&state, "binding").unwrap();
-    let position = producer.position("binding", &state, &store).await.unwrap();
+    let (position, recovered) = producer.position("binding", &state, &store).await.unwrap();
+    assert!(recovered);
     assert_eq!(position.capture_failures.len(), 1);
     assert_eq!(position.capture_failures[0].ranges[0].path, path);
     assert_eq!(position.cursor["inner"]["offset"], bytes.len());
@@ -650,7 +712,8 @@ async fn a_byte_refusal_rebuilds_a_large_frame_and_succeeds_on_the_next_attempt(
     }
     .save(&state, "binding")
     .unwrap();
-    let position = producer.position("binding", &state, &store).await.unwrap();
+    let (position, recovered) = producer.position("binding", &state, &store).await.unwrap();
+    assert!(recovered);
     assert!(position.capture_failures.is_empty());
     let wire = received.lock().unwrap();
     assert_large_frame_transfers(&wire);
@@ -781,7 +844,8 @@ async fn a_restart_after_a_fix_retries_malformed_and_material_content_refusals()
         if large {
             producer.max_message = 1;
         }
-        let position = producer.position("binding", &state, &store).await.unwrap();
+        let (position, recovered) = producer.position("binding", &state, &store).await.unwrap();
+        assert!(recovered);
         assert_eq!(position.cursor, json!({"segment":1}));
         assert!(
             UnacknowledgedFrames::load(&state, "binding")
@@ -1005,7 +1069,8 @@ async fn byte_mismatch_count_survives_a_producer_restart() {
     )
     .await
     .unwrap();
-    let position = producer.position("binding", &state, &store).await.unwrap();
+    let (position, recovered) = producer.position("binding", &state, &store).await.unwrap();
+    assert!(recovered);
     let received = received.lock().unwrap();
     assert_eq!(received.len(), 5);
     let Ingress::Events {
@@ -1069,7 +1134,8 @@ async fn a_saved_invalid_name_restarts_under_a_valid_attempt_name() {
     )
     .await
     .unwrap();
-    let position = producer.position("binding", &state, &store).await.unwrap();
+    let (position, recovered) = producer.position("binding", &state, &store).await.unwrap();
+    assert!(recovered);
     assert_eq!(position.cursor, json!({"segment":1}));
     let received = received.lock().unwrap();
     assert_eq!(received.len(), 1);
@@ -1100,6 +1166,24 @@ async fn missing_spool_needs_verified_stored_material_bytes() {
     .unwrap();
     let root = tempfile::tempdir().unwrap();
     let store = Store::open(root.path()).unwrap();
+    use drivers::live_stream::SpoolWriter;
+    use std::io::Write;
+    let spool = tempfile::tempdir().unwrap();
+    let mut writer = SpoolWriter::open_unwatched(spool.path(), Default::default()).unwrap();
+    let at = sinex_model::Timestamp::from_unix_secs(3).unwrap();
+    let path = spool.path().join("000000000000.stream");
+    writer.append(at, b"earlier").unwrap();
+    let offset = std::fs::metadata(&path).unwrap().len();
+    writer.append(at, b"synthetic ").unwrap();
+    writer.append(at, b"stored ").unwrap();
+    writer.sync().unwrap();
+    drop(writer);
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap()
+        .write_all(b"bytes")
+        .unwrap();
     let bytes = b"synthetic stored bytes";
     let blob = format!("blake3:{}", blake3::hash(bytes));
     let frame = Ingress::Material {
@@ -1122,24 +1206,40 @@ async fn missing_spool_needs_verified_stored_material_bytes() {
             parser_version: 1,
             part_index: 0,
             previous_part: None,
-            manifest: sinex_model::Manifest::from_json(json!({})),
+            manifest: sinex_model::Manifest::from_json(json!({
+                "file_offset": offset,
+                "spool_segment": 0,
+                "received_ns": [3000000000_i64, 3000000000_i64, null],
+            })),
         }),
     };
-    let ranges = [CapturedRange {
-        path: root.path().join("missing-spool"),
-        offset: 7,
-        length: bytes.len() as u64,
-        blob: blob.clone(),
-    }];
-    frame_bytes::write(
-        &store.0,
-        "stored",
-        frame.frame(),
-        &blob,
-        bytes.len() as u64,
-        bytes.as_slice(),
-    )
-    .unwrap();
+    let Ingress::Material { material, .. } = &frame else {
+        unreachable!()
+    };
+    let ranges = [CapturedRange::for_material(spool.path(), material)];
+    assert_eq!(ranges[0].path, path);
+    assert_eq!(ranges[0].offset, offset);
+    assert_eq!(
+        ranges[0].length,
+        std::fs::metadata(&path).unwrap().len() - offset
+    );
+    // Rebuild from the physical spool, then from the shorter, verified
+    // stored material after its segment disappears.
+    producer.rebuild(&frame, &ranges, &store).unwrap();
+    // A shortened range that only contains the plain payload still has the
+    // expected material hash. It cannot stand in for the captured frames.
+    let mut shortened = std::fs::read(&path).unwrap();
+    shortened.truncate(offset as usize);
+    shortened.extend_from_slice(bytes);
+    std::fs::write(&path, shortened).unwrap();
+    assert!(matches!(
+        producer.rebuild(&frame, &ranges, &store),
+        Err(Error::Refused {
+            kind: FrameRefusal::Bytes,
+            ..
+        })
+    ));
+    std::fs::remove_file(&path).unwrap();
     assert!(producer.rebuild(&frame, &ranges, &store).is_ok());
     let stored = frame_bytes::directory(&store.0, "stored", frame.frame())
         .join(blob.strip_prefix("blake3:").unwrap());

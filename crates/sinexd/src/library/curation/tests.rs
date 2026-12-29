@@ -1,7 +1,7 @@
 //! Curation against a real database and the real writer: requests
 //! are planned, stored as request material and admitted like every write.
+use super::super::Stored;
 use super::super::tests::{World, move_event, world};
-use super::super::{Library, Stored};
 use super::{STALE_PLAN, match_sidecars, plan_request};
 use authored::{History, RootState};
 use command_surface::FailureKind;
@@ -10,21 +10,17 @@ use serde_json::{Value, json};
 use sinex_library::curation::{Snapshot, header};
 use sinex_library::plan::{self, Caller, Outcome, Planned};
 use sinex_library::shown;
+use sinex_model::event_types::library::Act as LibraryAct;
 use sinex_model::event_types::library::{
     Curation, CurationKind, LibraryRecord, Target, ValueOrigin,
 };
 use sinex_model::{Class, Timestamp};
-use sinex_protocol::Request;
 use sqlx::Connection;
 
 async fn item(w: &mut World, name: &str, text: &str) -> String {
     let path = w.root.join(name);
     std::fs::write(&path, text).unwrap();
-    w.ok(Request::LibraryAdd {
-        path: path.display().to_string(),
-        reference: None,
-    })
-    .await;
+    w.add(&path, false).await;
     w.item_at(&path).await
 }
 
@@ -33,7 +29,7 @@ fn t(item: &str) -> Value {
 }
 
 async fn view(w: &mut World, item: &str) -> Value {
-    w.ok(Request::LibraryItem { item: item.into() }).await
+    crate::library::item_view(&mut w.conn, item).await.unwrap()
 }
 
 fn tag_state(view: &Value, tag: &str) -> Option<String> {
@@ -55,10 +51,9 @@ fn root(record: &str) -> String {
 }
 
 async fn entries(w: &mut World, collection: &str) -> Vec<Value> {
-    w.ok(Request::LibraryCollection {
-        collection: Some(collection.into()),
-    })
-    .await["entries"]
+    crate::library::collection_view(&mut w.conn, Some(collection))
+        .await
+        .unwrap()["entries"]
         .as_array()
         .unwrap()
         .clone()
@@ -236,23 +231,19 @@ async fn authorship_comes_from_the_caller_and_decides_precedence(db: devkit::pg:
     let mut w = world(db).await;
     let a = item(&mut w, "a.txt", "a").await;
     let set = |value: &str| json!([{"act": "set", "target": t(&a), "property": "medium", "value": value}]);
-    w.curate_as("agent:one", set("agent value")).await.unwrap();
-    w.curate_as("agent:two", set("other agent value"))
+    let one = w.curate_as("agent:one", set("agent value")).await.unwrap();
+    let two = w
+        .curate_as("agent:two", set("other agent value"))
         .await
         .unwrap();
-    // Two agents disagreeing is a conflict listing both.
-    let v = view(&mut w, &a).await;
-    assert_eq!(v["properties"]["medium"]["state"], "conflict");
-    assert_eq!(v["properties"]["medium"]["level"], "agent");
-    let supporting_records: Vec<&str> = v["properties"]["medium"]["values"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .flat_map(|pair| pair[1].as_array().unwrap())
-        .map(|s| s["author"].as_str().unwrap())
-        .collect();
-    assert_eq!(supporting_records.len(), 2, "{v}");
-    assert!(supporting_records.contains(&"agent:one") && supporting_records.contains(&"agent:two"));
+    // Check each value with its own supporting revision, including order.
+    let conflict = json!({
+        "state":"conflict", "level":"agent", "values":[
+            ["agent value", [{"record":written(&one, 0), "level":"agent", "author":"agent:one", "cites":null}]],
+            ["other agent value", [{"record":written(&two, 0), "level":"agent", "author":"agent:two", "cites":null}]]
+        ]
+    });
+    assert_eq!(view(&mut w, &a).await["properties"]["medium"], conflict);
     // The operator's value ranks above every agent's.
     let operator = w.curate(set("operator value")).await;
     let v = view(&mut w, &a).await;
@@ -276,10 +267,7 @@ async fn authorship_comes_from_the_caller_and_decides_precedence(db: devkit::pg:
     // Withdrawing the operator's value shows the agents' conflict again.
     w.curate(json!([{"act": "withdraw", "record": root(&written(&operator, 0))}]))
         .await;
-    assert_eq!(
-        view(&mut w, &a).await["properties"]["medium"]["level"],
-        "agent"
-    );
+    assert_eq!(view(&mut w, &a).await["properties"]["medium"], conflict);
 }
 
 #[devkit::test]
@@ -304,11 +292,7 @@ async fn entries_pin_their_revision_and_removal_addresses_one_entry(db: devkit::
     assert_eq!(left[0]["entry"], listed[0]["entry"], "the first A remains");
     // Editing A gives it a new revision; the entry still opens the old one.
     std::fs::write(w.root.join("a.txt"), "second bytes").unwrap();
-    w.ok(Request::LibraryAdd {
-        path: w.root.join("a.txt").display().to_string(),
-        reference: None,
-    })
-    .await;
+    w.add(&w.root.join("a.txt"), false).await;
     assert_ne!(view(&mut w, &a).await["revision"], pinned);
     assert_eq!(entries(&mut w, "c").await[0]["revision"], pinned);
     // Moving an entry is a revision of that entry only.
@@ -387,15 +371,7 @@ async fn repeated_current_targets_use_one_cut_and_refuse_a_changed_item(
     assert_eq!(item(&mut w, "b.txt", "unrelated update").await, b);
 
     let before = count(&mut w.conn).await;
-    let library = Library {
-        writer: &w.writer,
-        blobs: &w.blobs,
-        host: "h",
-        roots: &[],
-        cache: w.root.as_path(),
-        time_settings: sinex_model::time_settings::TimeSettings::new("Europe/Warsaw", 4, 0)
-            .unwrap(),
-    };
+    let (library, conn) = w.library();
     let refusal = library
         .store_planned(&mut reader, stale, "operator", at, "curate")
         .await
@@ -403,7 +379,7 @@ async fn repeated_current_targets_use_one_cut_and_refuse_a_changed_item(
         .failure();
     assert_eq!(refusal.kind, FailureKind::Conflict);
     assert_eq!(refusal.message, format!("{STALE_PLAN}; evaluate again"));
-    assert_eq!(count(&mut w.conn).await, before);
+    assert_eq!(count(conn).await, before);
 
     let admitted = library
         .store_planned(&mut reader, fresh, "operator", at, "curate")
@@ -420,12 +396,7 @@ async fn repeated_current_targets_use_one_cut_and_refuse_a_changed_item(
     }
     assert_eq!(item(&mut w, "a.txt", "third bytes").await, a);
     assert_eq!(view(&mut w, &a).await["revision"], revision(b"third bytes"));
-    let repeated = w
-        .ok(Request::LibraryCurate {
-            request_id: Some(request_id),
-            writes: acts,
-        })
-        .await;
+    let repeated = w.named(&request_id, &acts).await.unwrap();
     assert_eq!(repeated["repeat"], true);
     assert_eq!(repeated["written"], admitted["written"]);
     assert_eq!(count(&mut w.conn).await, before + 3);
@@ -470,19 +441,15 @@ async fn a_retried_request_is_answered_without_writing_and_other_content_is_refu
     let a = item(&mut w, "a.txt", "a").await;
     let writes: Vec<sinex_model::event_types::library::Act> =
         serde_json::from_value(json!([{"act": "note", "target": t(&a), "text": "once"}])).unwrap();
-    let send = |writes| Request::LibraryCurate {
-        request_id: Some("retry-1".into()),
-        writes,
-    };
-    let first = w.ok(send(writes.clone())).await;
+    let first = w.named("retry-1", &writes).await.unwrap();
     let before = count(&mut w.conn).await;
-    let again = w.ok(send(writes)).await;
+    let again = w.named("retry-1", &writes).await.unwrap();
     assert_eq!(again["repeat"], true);
     assert_eq!(again["written"], first["written"]);
     assert_eq!(count(&mut w.conn).await, before);
-    let other =
+    let other: Vec<LibraryAct> =
         serde_json::from_value(json!([{"act": "note", "target": t(&a), "text": "twice"}])).unwrap();
-    assert!(w.run(send(other)).await.is_err());
+    assert!(w.named("retry-1", &other).await.is_err());
 }
 
 #[devkit::test]
@@ -506,17 +473,9 @@ async fn a_plan_is_not_admitted_after_curation_changed_since_read_it(db: devkit:
     // Another request commits a curation record after the plan read.
     w.curate(json!([{"act": "tag", "target": t(&a), "tag": "x"}]))
         .await;
-    let library = Library {
-        writer: &w.writer,
-        blobs: &w.blobs,
-        host: "h",
-        roots: &[],
-        cache: w.root.as_path(),
-        time_settings: sinex_model::time_settings::TimeSettings::new("Europe/Warsaw", 4, 0)
-            .unwrap(),
-    };
+    let (library, conn) = w.library();
     let refused = library
-        .store_planned(&mut w.conn, stale, "operator", at, "curate")
+        .store_planned(conn, stale, "operator", at, "curate")
         .await
         .unwrap_err();
     assert!(refused.to_string().contains(STALE_PLAN), "{refused}");
@@ -554,18 +513,10 @@ async fn requests_planned_against_the_same_records_commit_once(db: devkit::pg::T
         plans.push((planned, at));
     }
     let mut other = w.connect().await;
-    let library = Library {
-        writer: &w.writer,
-        blobs: &w.blobs,
-        host: "h",
-        roots: &[],
-        cache: w.root.as_path(),
-        time_settings: sinex_model::time_settings::TimeSettings::new("Europe/Warsaw", 4, 0)
-            .unwrap(),
-    };
+    let (library, conn) = w.library();
     let (right, left) = (plans.pop().unwrap(), plans.pop().unwrap());
     let (first, second) = tokio::join!(
-        library.store_planned(&mut w.conn, left.0, "operator", left.1, "curate"),
+        library.store_planned(conn, left.0, "operator", left.1, "curate"),
         library.store_planned(&mut other, right.0, "operator", right.1, "curate"),
     );
     let refused = match (first, second) {
@@ -613,17 +564,9 @@ async fn a_stale_base_or_withdrawal_expectation_is_refused_inside_admission(
             .curate(json!([{"act": "set", "target": t(&a), "property": "medium", "value": value}]))
             .await;
         current = written(&between, 0);
-        let library = Library {
-            writer: &w.writer,
-            blobs: &w.blobs,
-            host: "h",
-            roots: &[],
-            cache: w.root.as_path(),
-            time_settings: sinex_model::time_settings::TimeSettings::new("Europe/Warsaw", 4, 0)
-                .unwrap(),
-        };
+        let (library, conn) = w.library();
         let refused = library
-            .store_planned(&mut w.conn, stale, "operator", at, "curate")
+            .store_planned(conn, stale, "operator", at, "curate")
             .await
             .unwrap_err();
         assert!(refused.to_string().contains(STALE_PLAN), "{refused}");
@@ -690,17 +633,9 @@ async fn a_plan_over_a_record_archived_and_tombstoned_since_is_refused(
                 "{answer:?}"
             );
         }
-        let library = Library {
-            writer: &w.writer,
-            blobs: &w.blobs,
-            host: "h",
-            roots: &[],
-            cache: w.root.as_path(),
-            time_settings: sinex_model::time_settings::TimeSettings::new("Europe/Warsaw", 4, 0)
-                .unwrap(),
-        };
+        let (library, conn) = w.library();
         let refused = library
-            .store_planned(&mut w.conn, planned, "operator", at, "curate")
+            .store_planned(conn, planned, "operator", at, "curate")
             .await
             .unwrap_err();
         assert!(
@@ -761,18 +696,10 @@ async fn untagging_after_a_rejection_leaves_no_statement(db: devkit::pg::TestDat
 /// Stored curation records written as they are, without planning, for
 /// rules about reading them back.
 async fn store_raw(w: &mut World, records: Vec<Curation>) {
-    let library = Library {
-        writer: &w.writer,
-        blobs: &w.blobs,
-        host: "h",
-        roots: &[],
-        cache: w.root.as_path(),
-        time_settings: sinex_model::time_settings::TimeSettings::new("Europe/Warsaw", 4, 0)
-            .unwrap(),
-    };
+    let (library, conn) = w.library();
     library
         .write(
-            &mut w.conn,
+            conn,
             records.into_iter().map(LibraryRecord::Curation).collect(),
             "operator",
             Stored {
@@ -927,6 +854,49 @@ fn shown_parts(view: &Value) -> Value {
     json!({"tags": view["tags"], "properties": view["properties"], "parts": view["parts"]})
 }
 
+#[devkit::test]
+async fn item_shows_statements_with_support_in_citation_order(db: devkit::pg::TestDatabase) {
+    let mut w = world(db).await;
+    let a = item(&mut w, "a.txt", "a").await;
+    let part = |name: &str| json!({"item":a,"revision":null,"rendition":null,"part":name});
+    let receipt = w
+        .curate(json!([
+            {"act":"tag","target":t(&a),"tag":"cat"},
+            {"act":"set","target":t(&a),"property":"medium","value":"ink"},
+            {"act":"set","target":t(&a),"property":"empty","value":null},
+            {"act":"reject","target":part("t=2-3"),"tag":"cat"},
+            {"act":"tag","target":part("t=1-2"),"tag":"cat"},
+            {"act":"note","target":part("t=3-4"),"text":"note only"}
+        ]))
+        .await;
+    let support = |index| {
+        json!([{
+            "record": written(&receipt,index), "level":"operator", "author":"operator", "cites":null
+        }])
+    };
+    let applied = |index| {
+        json!([{
+            "tag":"cat", "state":"applies", "level":"operator", "applied_by":support(index), "rejected_by":[]
+        }])
+    };
+    assert_eq!(
+        shown_parts(&view(&mut w, &a).await),
+        json!({
+            "tags":applied(0),
+            "properties":{
+                "medium":{"state":"value","level":"operator","value":"ink","supporting_records":support(1)},
+                "empty":{"state":"empty","level":"operator","supporting_records":support(2)}
+            },
+            "parts":[
+                {"target":part("t=1-2"),"properties":{},"tags":applied(4)},
+                {"target":part("t=2-3"),"properties":{},"tags":[{
+                    "tag":"cat","state":"rejected","level":"operator","applied_by":[],"rejected_by":support(3)
+                }]}
+            ]
+        })
+    );
+}
+
 async fn curation_events(w: &mut World, archived: bool) -> Vec<uuid::Uuid> {
     sqlx::query_scalar(
         "SELECT e.id FROM core.events e
@@ -1043,21 +1013,19 @@ async fn shown_values_match_function_after_generated_history(db: devkit::pg::Tes
             }
             let expected = expected_shown_values(&mut w).await;
             for item in &items {
-                let of_item: Vec<shown::Values> = expected
-                    .iter()
-                    .filter(|values| &values.target.item == item)
-                    .cloned()
-                    .collect();
+                // These generated acts all refer to whole items.
                 let whole = Target {
                     item: item.clone(),
                     ..Target::default()
                 };
-                let (tags, properties, parts) =
-                    crate::library::views::shown_by_target(&whole, &of_item);
-                shown_seen |= !tags.is_empty() || !properties.is_empty() || !parts.is_empty();
+                let expected = expected.iter().find(|v| v.target == whole);
+                shown_seen |= expected.is_some();
+                let (tags, properties) = expected
+                    .map(|v| (json!(v.tags), json!(v.properties)))
+                    .unwrap_or_else(|| (json!([]), json!({})));
                 assert_eq!(
                     shown_parts(&view(&mut w, item).await),
-                    json!({"tags": tags, "properties": properties, "parts": parts}),
+                    json!({"tags": tags, "properties": properties, "parts": []}),
                     "case {case}, item {item}"
                 );
             }
@@ -1072,12 +1040,9 @@ async fn shown_values_match_function_after_generated_history(db: devkit::pg::Tes
 async fn a_view_longer_than_representable_time_is_refused(db: devkit::pg::TestDatabase) {
     let mut w = world(db).await;
     let it = item(&mut w, "viewed.txt", "a viewed item\n").await;
-    let refused = w
-        .run(Request::LibraryViewed {
-            item: it,
-            seconds: Some(1e15),
-            player: Some("synthetic-player".into()),
-        })
+    let (library, conn) = w.library();
+    let refused = library
+        .viewed(conn, &it, Some(1e15), "synthetic-player", "operator")
         .await;
     assert!(refused.is_err(), "{refused:?}");
 }
@@ -1129,15 +1094,7 @@ async fn sidecar_import_conflicts_opaquely_when_a_guarded_item_joins_its_digest(
     .await
     .unwrap();
     assert_eq!(class, "guarded");
-    let library = Library {
-        writer: &w.writer,
-        blobs: &w.blobs,
-        host: "h",
-        roots: &[],
-        cache: w.root.as_path(),
-        time_settings: sinex_model::time_settings::TimeSettings::new("Europe/Warsaw", 4, 0)
-            .unwrap(),
-    };
+    let (library, _) = w.library();
     let refused = library
         .import_found(&mut agent, "agent", matched)
         .await
@@ -1160,13 +1117,10 @@ async fn sidecar_import_conflicts_opaquely_when_a_guarded_item_joins_its_digest(
             .kind,
         FailureKind::BadValue
     );
-    let request = || Request::LibraryImport {
-        path: export.path().display().to_string(),
-    };
-    let imported = w.run_as("agent", request()).await.unwrap();
+    let imported = w.import(export.path(), "agent").await.unwrap();
     assert_eq!(imported["files_with_sidecars_matched"], 1);
     assert_eq!(imported["values_imported"], 1);
-    let repeated = w.run_as("agent", request()).await.unwrap();
+    let repeated = w.import(export.path(), "agent").await.unwrap();
     assert_eq!(repeated["values_imported"], 0);
     assert_eq!(repeated["values_already_imported"], 1);
     assert_eq!(count(&mut w.conn).await, 1);
@@ -1205,21 +1159,14 @@ async fn an_import_names_a_media_file_it_cannot_digest(db: devkit::pg::TestDatab
         // A privileged test user reads any file; the case cannot arise.
         return;
     }
-    let answer = w
-        .run(Request::LibraryImport {
-            path: w.root.display().to_string(),
-        })
-        .await;
+    let answer = w.import(&w.root.clone(), "operator").await;
     std::fs::set_permissions(&media, std::fs::Permissions::from_mode(0o600)).unwrap();
     let error = answer.expect_err("an unreadable media file is refused");
     assert!(error.to_string().contains("unreadable.png"), "{error}");
 }
 
-fn named(id: &str, writes: Value) -> Request {
-    Request::LibraryCurate {
-        request_id: Some(id.into()),
-        writes: serde_json::from_value(writes).unwrap(),
-    }
+fn acts(writes: Value) -> Vec<LibraryAct> {
+    serde_json::from_value(writes).unwrap()
 }
 
 fn implies(tag: &str, other: &str) -> Value {
@@ -1251,15 +1198,12 @@ async fn a_retried_request_names_its_records_after_they_left(db: devkit::pg::Tes
     let mut w = world(db).await;
     let a = item(&mut w, "a.txt", "a").await;
     let send = |text: &str| {
-        named(
-            "two-notes",
-            json!([
-                {"act": "note", "target": t(&a), "text": text},
-                {"act": "tag", "target": t(&a), "tag": "x"},
-            ]),
-        )
+        acts(json!([
+            {"act": "note", "target": t(&a), "text": text},
+            {"act": "tag", "target": t(&a), "tag": "x"},
+        ]))
     };
-    let first = w.ok(send("private words")).await;
+    let first = w.named("two-notes", &send("private words")).await.unwrap();
     assert_eq!(root(&written(&first, 0)), "two-notes.1");
     let events: Vec<uuid::Uuid> = [0, 1]
         .iter()
@@ -1272,14 +1216,14 @@ async fn a_retried_request_names_its_records_after_they_left(db: devkit::pg::Tes
         (Act::Tombstone, events[0], ["tombstoned", "archived"]),
     ] {
         move_event(&mut w, act, event).await;
-        let again = w.ok(send("private words")).await;
+        let again = w.named("two-notes", &send("private words")).await.unwrap();
         assert_eq!(again["repeat"], true);
         assert_eq!(again["writes"], first["writes"]);
         assert_eq!(again["written"], first["written"]);
         assert_eq!(again["states"], json!(states));
     }
     assert_eq!(count(&mut w.conn).await, before - 1, "only the deletion");
-    assert!(w.run(send("other words")).await.is_err());
+    assert!(w.named("two-notes", &send("other words")).await.is_err());
     let kept: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM core.operations o LEFT JOIN core.operation_requests r
            ON r.operation_id = o.id
@@ -1294,6 +1238,107 @@ async fn a_retried_request_names_its_records_after_they_left(db: devkit::pg::Tes
     );
 }
 
+/// Resending a single state change after losing the reply may create a
+/// fresh receipt, but must not add another revision.
+#[devkit::test]
+async fn repeated_assignments_write_only_changes(db: devkit::pg::TestDatabase) {
+    let mut w = world(db).await;
+    let a = item(&mut w, "a.txt", "a").await;
+    w.curate(json!([{"act":"collect","collection":"list","target":t(&a)}]))
+        .await;
+    let set = |value: Value| json!({"act":"set","target":t(&a),"property":"medium","value":value});
+    let rate = |value: i32| json!({"act":"rate","target":t(&a),"scale":"stars","value":value});
+    for act in [
+        json!({"act":"define_scale","name":"stars","question":"How good?","range":[0,5]}),
+        json!({"act":"define_property","name":"medium","value_type":"text"}),
+        json!({"act":"define_tag","tag":"blue","description":"Blue shade"}),
+        json!({"act":"relate","tag":"blue","relation":"implies","other":"colour"}),
+        json!({"act":"dismiss","collection":"list","target":t(&a),"query":"q"}),
+        set(json!("paper")),
+        set(Value::Null),
+        set(json!("paper")),
+        rate(3),
+        rate(5),
+        rate(3),
+    ] {
+        let request = json!([act]);
+        let first = w.curate(request.clone()).await;
+        assert_eq!(
+            first["written"].as_array().unwrap().len(),
+            1,
+            "{act}: {first}"
+        );
+        let before = count(&mut w.conn).await;
+        let retry = w.curate(request).await;
+        assert_ne!(retry["request"], first["request"]);
+        assert_eq!(retry["written"], json!([]), "{act}: {retry}");
+        assert_eq!(retry["writes"], json!([{"already":[written(&first,0)]}]));
+        assert_eq!(count(&mut w.conn).await, before);
+    }
+    // Definition names are shared. A second author making the same
+    // declaration is a new revision with its own provenance.
+    let definition = json!([{"act":"define_tag","tag":"blue","description":"Blue shade"}]);
+    let other = w.curate_as("agent:one", definition.clone()).await.unwrap();
+    assert_eq!(other["written"][0]["revises"].as_array().unwrap().len(), 1);
+    let same = w.curate_as("agent:one", definition).await.unwrap();
+    assert_eq!(same["written"], json!([]));
+
+    let current = w.curate(json!([set(json!("paper"))])).await;
+    let mut conditional = set(json!("paper"));
+    conditional["expects"] = current["writes"][0]["already"][0].clone();
+    let next = w.curate(json!([conditional])).await;
+    assert_eq!(
+        next["written"][0]["revises"],
+        json!([conditional["expects"]])
+    );
+    assert!(w.curate_as("operator", json!([conditional])).await.is_err());
+}
+
+/// A repeated untag depends on both the original application and the
+/// withdrawal. Undoing that withdrawal before admission invalidates the plan.
+#[devkit::test]
+async fn repeated_untag_observes_the_authors_withdrawal(db: devkit::pg::TestDatabase) {
+    let mut w = world(db).await;
+    let a = item(&mut w, "a.txt", "a").await;
+    let tag = json!([{"act":"tag","target":t(&a),"tag":"x"}]);
+    let untag = json!([{"act":"untag","target":t(&a),"tag":"x"}]);
+    w.curate(tag).await;
+    let removed = w.curate(untag.clone()).await;
+    let rejected = json!([{"act":"reject","target":t(&a),"tag":"x"}]);
+    w.curate_as("agent:one", rejected).await.unwrap();
+    assert!(w.curate_as("agent:one", untag.clone()).await.is_err());
+    let caller = Caller {
+        author: "operator".into(),
+        via: "api".into(),
+    };
+    let at = Timestamp::now();
+    let writes = acts(untag);
+    let Outcome::Written(stale) =
+        plan_request(&mut w.conn, Some("race".into()), &writes, &caller, at)
+            .await
+            .unwrap()
+    else {
+        panic!("a new request")
+    };
+    assert!(stale.records.is_empty());
+    w.curate(json!([{"act":"withdraw","record":root(&written(&removed,0))}]))
+        .await;
+    let (library, conn) = w.library();
+    let refused = library
+        .store_planned(conn, stale, "operator", at, "curate")
+        .await
+        .unwrap_err()
+        .failure();
+    assert_eq!(refused.kind, FailureKind::Conflict);
+    assert_eq!(refused.code.as_deref(), Some("stale"));
+    let fresh = w.named("race", &writes).await.unwrap();
+    assert_eq!(fresh["written"].as_array().unwrap().len(), 1);
+    let retry = w
+        .curate(json!([{"act":"untag","target":t(&a),"tag":"x"}]))
+        .await;
+    assert_eq!(retry["written"], json!([]));
+}
+
 /// A request that found everything already said stays answered so, also from
 /// a new session after others changed what it had found.
 #[devkit::test]
@@ -1302,18 +1347,60 @@ async fn a_request_that_changed_nothing_stays_answered(db: devkit::pg::TestDatab
     let a = item(&mut w, "a.txt", "a").await;
     let tag = json!([{"act": "tag", "target": t(&a), "tag": "x"}]);
     let tagged = w.curate(tag.clone()).await;
-    let first = w.ok(named("no-op", tag.clone())).await;
+    let first = w.named("no-op", &acts(tag.clone())).await.unwrap();
     assert_eq!(first["written"], json!([]));
     assert_eq!(first["writes"], json!([{"already": [written(&tagged, 0)]}]));
     w.curate(json!([{"act": "untag", "target": t(&a), "tag": "x"}]))
         .await;
     let before = count(&mut w.conn).await;
     w.conn = w.connect().await;
-    let again = w.ok(named("no-op", tag)).await;
+    let again = w.named("no-op", &acts(tag)).await.unwrap();
     assert_eq!(again["repeat"], true);
     assert_eq!(again["writes"], first["writes"]);
     assert_eq!(count(&mut w.conn).await, before);
     assert_eq!(tag_state(&view(&mut w, &a).await, "x"), None);
+}
+
+/// A no-op is still a decision based on a specific revision. If another
+/// writer removes the tag before admission, the stale answer cannot be saved.
+#[devkit::test]
+async fn a_stale_no_op_leaves_its_request_id_free(db: devkit::pg::TestDatabase) {
+    let mut w = world(db).await;
+    let a = item(&mut w, "a.txt", "a").await;
+    let tag = json!([{"act": "tag", "target": t(&a), "tag": "x"}]);
+    w.curate(tag.clone()).await;
+    let writes = acts(tag);
+    let at = Timestamp::now();
+    let caller = Caller {
+        author: "operator".into(),
+        via: "api".into(),
+    };
+    let Outcome::Written(stale) =
+        plan_request(&mut w.conn, Some("race".into()), &writes, &caller, at)
+            .await
+            .unwrap()
+    else {
+        panic!("a new request")
+    };
+    assert!(stale.records.is_empty());
+    w.curate(json!([{"act": "untag", "target": t(&a), "tag": "x"}]))
+        .await;
+    let before = count(&mut w.conn).await;
+    let (library, conn) = w.library();
+    let refused = library
+        .store_planned(conn, stale, "operator", at, "curate")
+        .await
+        .unwrap_err()
+        .failure();
+    assert_eq!(refused.kind, FailureKind::Conflict);
+    assert_eq!(refused.code.as_deref(), Some("stale"));
+    w.conn = w.connect().await;
+    let accepted = w.named("race", &writes).await.unwrap();
+    assert_eq!(accepted["written"].as_array().unwrap().len(), 1);
+    let repeated = w.named("race", &writes).await.unwrap();
+    assert_eq!(repeated["repeat"], true);
+    assert_eq!(repeated["written"], accepted["written"]);
+    assert_eq!(count(&mut w.conn).await, before + 1);
 }
 
 /// A refused request leaves its ID free for the corrected one.
@@ -1322,8 +1409,8 @@ async fn a_refused_request_does_not_take_its_id(db: devkit::pg::TestDatabase) {
     let mut w = world(db).await;
     let a = item(&mut w, "a.txt", "a").await;
     let to = |target: &str| json!([{"act": "tag", "target": t(target), "tag": "x"}]);
-    assert!(w.run(named("again", to("no-such-item"))).await.is_err());
-    let done = w.ok(named("again", to(&a))).await;
+    assert!(w.named("again", &acts(to("no-such-item"))).await.is_err());
+    let done = w.named("again", &acts(to(&a))).await.unwrap();
     assert_eq!(done["written"].as_array().unwrap().len(), 1);
 }
 
@@ -1379,18 +1466,10 @@ async fn two_valid_requests_that_close_a_cycle_together_commit_once(db: devkit::
         plans.push((planned, at));
     }
     let mut other = w.connect().await;
-    let library = Library {
-        writer: &w.writer,
-        blobs: &w.blobs,
-        host: "h",
-        roots: &[],
-        cache: w.root.as_path(),
-        time_settings: sinex_model::time_settings::TimeSettings::new("Europe/Warsaw", 4, 0)
-            .unwrap(),
-    };
+    let (library, conn) = w.library();
     let (restored, inverse) = (plans.pop().unwrap(), plans.pop().unwrap());
     let (first, second) = tokio::join!(
-        library.store_planned(&mut w.conn, inverse.0, "operator", inverse.1, "curate"),
+        library.store_planned(conn, inverse.0, "operator", inverse.1, "curate"),
         library.store_planned(&mut other, restored.0, "operator", restored.1, "curate"),
     );
     let refused = match (first, second) {

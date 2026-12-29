@@ -1,5 +1,5 @@
-//! The systemd journal, on `LiveStream`. Capture runs `journalctl -o json
-//! --all` (following, or once to the end) and spools every entry as it
+//! The systemd journal, on `LiveStream`. Capture runs `journalctl -o export`
+//! (following, or once to the end) and spools every entry as it
 //! arrives; journald rotates and vacuums its files, so the spool and then the
 //! content store are what keep an entry. Archived journal files (a copied
 //! `/var/log/journal`, a recovered machine's) are captured the same way from
@@ -55,10 +55,10 @@ use sinex_source_core::discovery::{
 use sinex_source_core::drivers::live_stream::{self, LiveStream, Rotation, SpoolWriter};
 use sinex_source_core::registry::{Expectation, Intake, Shape, SourceSpec};
 use sinex_source_core::{Stateless, StatelessParser};
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub const SPEC: SourceSpec = SourceSpec {
     name: "machine.journald",
@@ -66,7 +66,7 @@ pub const SPEC: SourceSpec = SourceSpec {
     expect: Expectation::continuous_hours(1),
     purpose: "machine timeline, service health, unit and boot intervals, and recall",
     parser: "journald-json",
-    parser_version: 5,
+    parser_version: 6,
     event_types: &[
         "journal.entry",
         "capture.gap",
@@ -110,7 +110,9 @@ fn text(value: &Value) -> Option<String> {
                 .iter()
                 .map(|b| b.as_u64().and_then(|b| u8::try_from(b).ok()))
                 .collect();
-            bytes.and_then(|b| String::from_utf8(b).ok())
+            bytes
+                .and_then(|b| String::from_utf8(b).ok())
+                .filter(|s| !s.contains('\0'))
         }
         Value::Array(items) => items.first().and_then(text),
         _ => None,
@@ -271,27 +273,125 @@ fn state_change(entry: &JournalEntry) -> Option<JournalReading> {
     }
 }
 
+/// Read one systemd journal export entry, including its terminating blank
+/// line. Only field headers are line-oriented. In particular a binary value
+/// may contain two consecutive newlines or what looks like another cursor.
+fn read_export(
+    input: &mut impl BufRead,
+    raw: &mut Vec<u8>,
+    mut visit: impl FnMut(&str, &[u8]),
+) -> io::Result<bool> {
+    let truncated = || io::Error::new(io::ErrorKind::UnexpectedEof, "incomplete journal entry");
+    loop {
+        let start = raw.len();
+        if input.read_until(b'\n', raw)? == 0 && start == 0 {
+            return Ok(false);
+        }
+        let header = raw[start..].strip_suffix(b"\n").ok_or_else(truncated)?;
+        if header.is_empty() {
+            return Ok(true);
+        }
+        let (end, value) = if let Some(eq) = header.iter().position(|&b| b == b'=') {
+            (start + eq, &header[eq + 1..])
+        } else {
+            let end = raw.len() - 1;
+            let mut size = [0; 8];
+            input.read_exact(&mut size)?;
+            raw.extend_from_slice(&size);
+            let len = u64::from_le_bytes(size);
+            let data = raw.len();
+            // Read only available bytes rather than allocating a declared size.
+            let mut field = input.by_ref().take(len);
+            field.read_to_end(raw)?;
+            if field.limit() != 0 {
+                return Err(truncated());
+            }
+            let mut separator = [0];
+            input.read_exact(&mut separator)?;
+            if separator != *b"\n" {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "missing journal field separator",
+                ));
+            }
+            raw.push(b'\n');
+            (end, &raw[data..raw.len() - 1])
+        };
+        let name = std::str::from_utf8(&raw[start..end])
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        visit(name, value);
+    }
+}
+
+fn repeated(value: &Value) -> bool {
+    matches!(value, Value::Array(values) if !values.iter().all(Value::is_u64))
+}
+
+/// systemd's JSON view allows LF and TAB, but rejects other control
+/// characters and Unicode noncharacters. Export uses length framing even
+/// for printable text containing a newline.
+fn printable(c: char) -> bool {
+    matches!(c, '\n' | '\t')
+        || (!c.is_control()
+            && !matches!(c, '\u{fdd0}'..='\u{fdef}')
+            && (c as u32 & 0xfffe) != 0xfffe)
+}
+
+fn export_fields(mut bytes: &[u8]) -> Result<Map<String, Value>, RecordError> {
+    use serde_json::map::Entry;
+    let mut fields = Map::new();
+    let found = read_export(&mut bytes, &mut Vec::new(), |name, data| {
+        let value = match std::str::from_utf8(data) {
+            Ok(text) if text.chars().all(printable) => Value::String(text.to_owned()),
+            _ => Value::Array(data.iter().copied().map(Value::from).collect()),
+        };
+        match fields.entry(name) {
+            Entry::Vacant(slot) => {
+                slot.insert(value);
+            }
+            Entry::Occupied(mut slot) => {
+                let prior = slot.get_mut();
+                if !repeated(prior) {
+                    *prior = Value::Array(vec![prior.take()]);
+                }
+                prior.as_array_mut().unwrap().push(value);
+            }
+        }
+    })
+    .record("invalid journal export")?;
+    if !found || !bytes.is_empty() {
+        return Err(RecordError::new("expected a single journal entry"));
+    }
+    Ok(fields)
+}
+
 impl StatelessParser for JournaldParser {
-    type Record<'a> = Map<String, Value>;
+    type Record<'a> = live_stream::Captured;
     type Payload = JournalReading;
 
     fn parse(
         &self,
-        record: &Map<String, Value>,
-
-        _context: &sinex_source_core::RecordContext<'_>,
+        record: &live_stream::Captured,
+        _: &sinex_source_core::RecordContext<'_>,
     ) -> Result<Vec<JournalReading>, RecordError> {
-        let (_, line) = live_stream::received(record).map_err(RecordError::new)?;
-        read_entry(&line)
+        // Historical captures contain the journal's JSON output.
+        let bytes = record.bytes.as_slice();
+        if bytes.trim_ascii_start().starts_with(b"{") || bytes.trim_ascii().is_empty() {
+            read_json(bytes)
+        } else {
+            read_entry(export_fields(bytes)?)
+        }
     }
 }
 
-fn read_entry(line: &[u8]) -> Result<Vec<JournalReading>, RecordError> {
+fn read_json(line: &[u8]) -> Result<Vec<JournalReading>, RecordError> {
     if line.iter().all(u8::is_ascii_whitespace) {
         return Ok(vec![]);
     }
-    let mut fields: Map<String, Value> =
-        serde_json::from_slice(line).record("journal entry is not a JSON object")?;
+    read_entry(serde_json::from_slice(line).record("journal entry is not a JSON object")?)
+}
+
+fn read_entry(mut fields: Map<String, Value>) -> Result<Vec<JournalReading>, RecordError> {
     let cursor = match fields.remove("__CURSOR") {
         Some(Value::String(c)) if !c.is_empty() => c,
         _ => return Err(RecordError::new("journal entry has no __CURSOR")),
@@ -299,12 +399,15 @@ fn read_entry(line: &[u8]) -> Result<Vec<JournalReading>, RecordError> {
     let mut take = |name: &str| -> Option<String> {
         let value = fields.get(name)?;
         let decoded = text(value)?;
-        fields.remove(name);
+        // A typed slot can project only the first of several values.
+        if !repeated(value) {
+            fields.remove(name);
+        }
         Some(decoded)
     };
     let logged_at = take("__REALTIME_TIMESTAMP")
         .and_then(|us| us.parse::<i128>().ok())
-        .and_then(|us| Timestamp::from_unix_ns(us * 1_000).ok());
+        .and_then(|us| Timestamp::from_unix_ns(us.checked_mul(1_000)?).ok());
     let unit = take("_SYSTEMD_UNIT");
     let user_unit = take("_SYSTEMD_USER_UNIT");
     let from_sinex =
@@ -339,7 +442,6 @@ pub const EXPORT_SPEC: SourceSpec = SourceSpec {
     expect: Expectation::Export,
     parser: "journald-json-export",
     framer: sinex_source_core::Framer::export(
-        frame_export,
         sinex_source_core::drivers::export_archive::Framing::Lines,
     ),
     purpose: SPEC.purpose,
@@ -349,25 +451,21 @@ pub const EXPORT_SPEC: SourceSpec = SourceSpec {
 };
 
 #[cfg(feature = "full")]
-fn frame_export(bytes: &[u8]) -> (Vec<(usize, usize)>, usize) {
-    sinex_source_core::drivers::export_archive::Framing::Lines.frame(bytes, true)
-}
-
-#[cfg(feature = "full")]
 pub struct JournalExportParser;
 
 #[cfg(feature = "full")]
 impl StatelessParser for JournalExportParser {
     type Record<'a> = &'a [u8];
     type Payload = JournalReading;
+    // Blank export lines are material-only records and count toward the cut.
+    const READS_BLANK_RECORDS: bool = true;
 
     fn parse(
         &self,
         record: &&[u8],
-
         _: &sinex_source_core::RecordContext<'_>,
     ) -> Result<Vec<JournalReading>, RecordError> {
-        read_entry(record)
+        read_json(record)
     }
 }
 
@@ -422,7 +520,7 @@ const RESUME_FILE: &str = "resume-cursor";
 /// The cursor to resume after: the last complete entry in the spool, or, when
 /// no segment holds one any more, the resume file's.
 fn resume_cursor(spool: &Path) -> std::io::Result<Option<String>> {
-    if !spool.exists() {
+    if !spool.try_exists()? {
         return Ok(None);
     }
     if let Some(cursor) = last_spooled_cursor(spool)? {
@@ -447,6 +545,14 @@ fn save_resume_cursor(spool: &Path, cursor: &str) -> std::io::Result<()> {
 fn last_spooled_cursor(spool: &Path) -> std::io::Result<Option<String>> {
     for index in live_stream::segments(spool)?.into_iter().rev() {
         let path = spool.join(format!("{index:012}.ndjson"));
+        if !path.try_exists()? {
+            for record in live_stream::segment_records(spool, index)?.rev() {
+                if let Some(cursor) = entry_cursor(&record?.bytes)? {
+                    return Ok(Some(cursor));
+                }
+            }
+            continue;
+        }
         let mut file = std::fs::File::open(&path)?;
         let len = file.metadata()?.len();
         // Read backwards in growing windows until a complete line is found.
@@ -472,12 +578,9 @@ fn last_spooled_cursor(spool: &Path) -> std::io::Result<Option<String>> {
                 window *= 4;
                 continue;
             }
-            let record: Map<String, Value> = match serde_json::from_slice(&complete[start..]) {
-                Ok(r) => r,
-                Err(_) => break,
-            };
-            if let Ok((_, line)) = live_stream::received(&record)
-                && let Some(cursor) = entry_cursor(&line)
+            use sinex_source_core::RecordShape;
+            if let Ok(record) = live_stream::Captured::decode(&complete[start..])
+                && let Some(cursor) = json_cursor(&record.bytes)
             {
                 return Ok(Some(cursor));
             }
@@ -487,8 +590,17 @@ fn last_spooled_cursor(spool: &Path) -> std::io::Result<Option<String>> {
     Ok(None)
 }
 
-/// The `__CURSOR` of one `journalctl -o json` line.
-fn entry_cursor(line: &[u8]) -> Option<String> {
+fn entry_cursor(mut entry: &[u8]) -> io::Result<Option<String>> {
+    let mut cursor = None;
+    read_export(&mut entry, &mut Vec::new(), |name, value| {
+        if name == "__CURSOR" && !value.is_empty() {
+            cursor = std::str::from_utf8(value).ok().map(str::to_owned);
+        }
+    })?;
+    Ok(cursor)
+}
+
+fn json_cursor(line: &[u8]) -> Option<String> {
     #[derive(serde::Deserialize)]
     struct Cursor {
         #[serde(rename = "__CURSOR")]
@@ -556,7 +668,7 @@ pub fn capture(
 ) -> std::io::Result<u64> {
     settings.validate().map_err(std::io::Error::other)?;
     let mut command = Command::new("journalctl");
-    command.args(["--output=json", "--all", "--no-pager", "--quiet"]);
+    command.args(["--output=export", "--all", "--no-pager", "--quiet"]);
     if let Some(directory) = &settings.directory {
         command.arg(format!("--directory={directory}"));
     }
@@ -600,44 +712,23 @@ pub fn capture(
 /// Copy entries into the spool, syncing at least every `sync_every` and then
 /// recording the last synced entry's cursor in the resume file.
 fn spool_entries(
-    mut reader: impl BufRead,
+    reader: impl live_stream::CaptureInput,
     writer: &mut SpoolWriter,
     spool: &Path,
     sync_every: Duration,
 ) -> std::io::Result<u64> {
-    let mut line = Vec::new();
-    let mut count = 0;
-    let mut last_sync = Instant::now();
-    let mut last_cursor: Option<String> = None;
-    let mut saved_cursor: Option<String> = None;
-    let mut sync = |writer: &mut SpoolWriter, last: &Option<String>| -> std::io::Result<()> {
-        writer.sync()?;
-        if let Some(cursor) = last
-            && saved_cursor.as_ref() != Some(cursor)
-        {
-            save_resume_cursor(spool, cursor)?;
-            saved_cursor = Some(cursor.clone());
-        }
-        Ok(())
-    };
-    loop {
-        line.clear();
-        if reader.read_until(b'\n', &mut line)? == 0 {
-            break;
-        }
-        let body = line.strip_suffix(b"\n").unwrap_or(&line);
-        writer.append(Timestamp::now(), body)?;
-        count += 1;
-        if let Some(cursor) = entry_cursor(body) {
-            last_cursor = Some(cursor);
-        }
-        if last_sync.elapsed() >= sync_every {
-            sync(writer, &last_cursor)?;
-            last_sync = Instant::now();
-        }
-    }
-    sync(writer, &last_cursor)?;
-    Ok(count)
+    live_stream::capture_records(
+        reader,
+        writer,
+        sync_every,
+        |mut reader, raw| read_export(&mut reader, raw, |_, _| {}),
+        |raw| {
+            if let Some(cursor) = entry_cursor(raw)? {
+                save_resume_cursor(spool, &cursor)?;
+            }
+            Ok(())
+        },
+    )
 }
 
 super::input_format! {

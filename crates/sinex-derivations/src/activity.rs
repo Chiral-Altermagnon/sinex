@@ -168,9 +168,6 @@ fn hours(input: &KeyView<'_>, env: &Env) -> Vec<HourKey> {
         let Ok(next) = env.time_settings.hour_end(hour) else {
             break;
         };
-        if next <= hour {
-            break;
-        }
         hour = next;
     }
     keys
@@ -178,9 +175,6 @@ fn hours(input: &KeyView<'_>, env: &Env) -> Vec<HourKey> {
 
 fn partition(key: &HourKey, env: &Env) -> Option<(i128, i128)> {
     let start = key.hour;
-    if env.time_settings.hour_start(start).ok()? != start {
-        return None;
-    }
     Some((
         start.unix_ns(),
         env.time_settings.hour_end(start).ok()?.unix_ns(),
@@ -241,7 +235,7 @@ fn counts<'a>(
     counts
 }
 
-fn union_ranges(mut ranges: Vec<(i128, i128)>) -> Vec<(i128, i128)> {
+pub(crate) fn union_ranges(mut ranges: Vec<(i128, i128)>) -> Vec<(i128, i128)> {
     ranges.sort_unstable();
     let mut union: Vec<(i128, i128)> = Vec::new();
     for (start, end) in ranges {
