@@ -207,6 +207,15 @@ in {
       cat >> "$PGDATA/postgresql.conf" <<EOF
       listen_addresses = ${"''"}
       unix_socket_directories = '$PGHOST'
+      # This new cluster is discarded after verification. Vacuuming each
+      # freshly loaded chunk competes with the rest of the restore for WAL.
+      autovacuum = off
+      # Bulk index creation logs full pages in the checksummed cluster.
+      # Use the product's compression and allow room between checkpoints.
+      wal_compression = lz4
+      max_wal_size = 8GB
+      # The single restore builds indexes serially over multi-GiB chunks.
+      maintenance_work_mem = 512MB
       shared_preload_libraries = 'timescaledb'
       timescaledb.telemetry_level = 'off'
       timescaledb.enable_chunk_skipping = on
