@@ -3,6 +3,8 @@
 mod domain;
 pub mod execution;
 pub mod mcp;
+mod reading;
+pub use reading::records_text;
 mod steps;
 use command_surface::{
     ArgumentForm, ArgumentSpec, Deadlines, FailureKind, LatencyClass, OperationDeclarations,
@@ -118,7 +120,7 @@ pub fn query_help(program: &str) -> String {
          Filters: F:VALUE natural match, F = VALUE exact, F ^ PREFIX, since:7d, when in yesterday|last 7d|2026-08, F:known, F:unknown, (A | B), AND, OR, NOT.\n\
          Transforms: sort by F [desc], limit N, fields F, ..., group by F, agg FN(F) as NAME, count, fill, first N.\n\
          On a listing or plain read, --format citation prints one event reference per line, --format schema describes the reply offline and --format json prints the complete answer.\n\
-         Payload fields are payload.NAME; `{program} fields` lists the declared fields.\n\nExamples:\n"
+         Payload fields are payload.NAME; `{program} help fields` lists the declared fields.\n\nExamples:\n"
     );
     for (selection, meaning) in QUERY_EXAMPLES {
         text.push_str(&format!("  {program} '{selection}'\n      {meaning}\n"));
@@ -650,6 +652,7 @@ fn read_description() -> String {
 fn render_page(page: &RowsReply, _: TextStyle) -> String {
     page.recall_text()
         .map(str::to_owned)
+        .or_else(|| records_text(page))
         .unwrap_or_else(|| serde_json::to_string_pretty(page).expect("query page serializes"))
 }
 
