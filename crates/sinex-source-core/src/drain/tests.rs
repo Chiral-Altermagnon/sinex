@@ -73,7 +73,10 @@ fn commands(chunks: &[DrainOutput]) -> Vec<(u64, String)> {
         .filter_map(|o| match o {
             RecordOutcome::Events { location, events } => Some((
                 location.unwrap().record_offset,
-                events[0].payload["command"].as_str().unwrap().to_owned(),
+                events.first()?.payload["command"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
             )),
             RecordOutcome::Failure { .. } => None,
         })
@@ -152,11 +155,36 @@ fn oversized_record_goes_alone() {
 }
 
 #[devkit::test]
-fn blank_records_are_skipped_not_failed() {
+fn blank_records_count_as_headers_without_emitting_readings() {
     let out = run(b"a\n     \nb\n", Value::Null, Limits::default());
     assert_eq!(commands(&out), vec![(0, "a".into()), (8, "b".into())]);
     assert_eq!(out[0].failures, 0);
     assert_eq!(out[0].end, 10);
+    let mut totals = sinex_model::Accounting {
+        framed: 3,
+        ..Default::default()
+    };
+    totals.records(&out[0].outcomes);
+    assert_eq!((totals.read, totals.headers), (2, 1));
+    totals.balanced().unwrap();
+    let blanks = run(
+        b"\n\n\n\n\n",
+        Value::Null,
+        Limits {
+            max_events: 2,
+            ..Limits::default()
+        },
+    );
+    assert_eq!(
+        blanks
+            .iter()
+            .map(|chunk| (chunk.end, chunk.outcomes.len()))
+            .collect::<Vec<_>>(),
+        [(2, 2), (4, 2), (5, 1)]
+    );
+    assert!(blanks.iter().all(|chunk| chunk.events == 0
+        && chunk.failures == 0
+        && chunk.carry == serde_json::json!(0)));
 }
 
 #[devkit::test]
@@ -433,7 +461,7 @@ fn stored_reader_holds_one_record_and_stops_at_a_read_fault() {
 }
 
 #[devkit::test]
-fn a_blank_record_is_no_record_and_leaves_the_carry_alone() {
+fn a_blank_record_leaves_the_carry_alone() {
     let bytes = b"  \nkept\n";
     let records = lines(bytes);
     let chunks = drain(
@@ -482,7 +510,7 @@ fn an_export_tar_member_can_hold_several_records() {
 }
 
 #[devkit::test]
-fn parser_carry_cites_the_record_location_used_by_the_drain() {
+fn parser_carry_cites_the_last_nonblank_record_across_streamed_and_slice_chunks() {
     use std::io::Write;
     struct Remember;
     impl Parser for Remember {
@@ -510,7 +538,7 @@ fn parser_carry_cites_the_record_location_used_by_the_drain() {
                 class: Class::Open,
                 material,
                 bytes,
-                records: &[(6, 8), (9, 11)],
+                records: &[(6, 8), (8, 9), (9, 11)],
                 carry: Value::Null,
                 reading_order: &|_| ReadingOrder(100),
                 limits: Limits {
@@ -521,13 +549,22 @@ fn parser_carry_cites_the_record_location_used_by_the_drain() {
             },
         )
         .unwrap();
-        assert_eq!(chunks.len(), 2);
-        for (chunk, record_offset) in chunks.iter().zip([6, 9]) {
+        assert_eq!(chunks.len(), 3);
+        for (chunk, (record_offset, last_read, end)) in
+            chunks.iter().zip([(6, 6, 8), (8, 6, 9), (9, 9, 11)])
+        {
             let expected = RecordLocation {
                 material,
                 record_offset,
             };
-            assert_eq!(chunk.carry, serde_json::json!(expected));
+            assert_eq!(chunk.end, end);
+            assert_eq!(
+                chunk.carry,
+                serde_json::json!(RecordLocation {
+                    material,
+                    record_offset: last_read
+                })
+            );
             let [RecordOutcome::Events { location, .. }] = chunk.outcomes.as_slice() else {
                 panic!("expected one record");
             };
