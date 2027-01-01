@@ -1976,7 +1976,9 @@ async fn deletion_marker_is_atomic_with_catalog_transition_and_material_readmiss
         .await
         .unwrap();
     let mut tx = conn.begin().await.unwrap();
-    bytes::mark_removing(&mut tx, &name).await.unwrap();
+    bytes::mark_removing(&mut tx, std::slice::from_ref(&name))
+        .await
+        .unwrap();
     let marked: bool = sqlx::query_scalar("SELECT deleting FROM core.blob_extents WHERE hash=$1")
         .bind(&name)
         .fetch_one(&mut *tx)
@@ -1991,7 +1993,9 @@ async fn deletion_marker_is_atomic_with_catalog_transition_and_material_readmiss
         .unwrap();
     assert!(!marked);
     let mut tx = conn.begin().await.unwrap();
-    bytes::mark_removing(&mut tx, &name).await.unwrap();
+    bytes::mark_removing(&mut tx, std::slice::from_ref(&name))
+        .await
+        .unwrap();
     tx.commit().await.unwrap();
     let (removed, left) = remove_unreferenced(&mut conn, &blobs).await.unwrap();
     assert!(
@@ -2005,7 +2009,9 @@ async fn deletion_marker_is_atomic_with_catalog_transition_and_material_readmiss
         .unwrap();
     assert!(!marked, "cancelling deletion clears its marker immediately");
     let mut tx = conn.begin().await.unwrap();
-    bytes::mark_removing(&mut tx, &name).await.unwrap();
+    bytes::mark_removing(&mut tx, std::slice::from_ref(&name))
+        .await
+        .unwrap();
     tx.commit().await.unwrap();
     // Admission restores an existing descriptor even when no new bytes were prepared.
     let id = MaterialId::new();
@@ -2052,7 +2058,9 @@ async fn deleting_a_direct_blob_preserves_its_bytes_as_a_held_chunk_then_reclaim
     // First mark the directly stored blob. Later admission of the chunked blob
     // must clear the marker without appending those bytes again.
     let mut tx = conn.begin().await.unwrap();
-    bytes::mark_removing(&mut tx, &direct).await.unwrap();
+    bytes::mark_removing(&mut tx, std::slice::from_ref(&direct))
+        .await
+        .unwrap();
     tx.commit().await.unwrap();
     let parent = format!("blake3:{}", blake3::hash(b"abcxyz").to_hex());
     let other = hashed_blobs::Preparation::new(scratch.path())
@@ -2076,6 +2084,10 @@ async fn deleting_a_direct_blob_preserves_its_bytes_as_a_held_chunk_then_reclaim
         )
         .unwrap();
     let (removed, left) = remove_unreferenced(&mut conn, &blobs).await.unwrap();
+    assert!(
+        !owned_blob_removed(&mut conn, &direct).await.unwrap(),
+        "pending chunk still holds the direct extent"
+    );
     assert_eq!(removed, std::slice::from_ref(&direct));
     assert!(left.is_empty());
     assert_eq!(
@@ -2107,7 +2119,9 @@ async fn deleting_a_direct_blob_preserves_its_bytes_as_a_held_chunk_then_reclaim
         .await
         .unwrap();
     let mut tx = conn.begin().await.unwrap();
-    bytes::mark_removing(&mut tx, &direct).await.unwrap();
+    bytes::mark_removing(&mut tx, std::slice::from_ref(&direct))
+        .await
+        .unwrap();
     tx.commit().await.unwrap();
     drop(blobs);
     let blobs = crate::Blobs::open(dir.path()).unwrap();
@@ -2134,9 +2148,12 @@ async fn deleting_a_direct_blob_preserves_its_bytes_as_a_held_chunk_then_reclaim
         b"abcxyz"
     );
     let mut tx = conn.begin().await.unwrap();
-    bytes::mark_removing(&mut tx, &parent).await.unwrap();
+    bytes::mark_removing(&mut tx, std::slice::from_ref(&parent))
+        .await
+        .unwrap();
     tx.commit().await.unwrap();
     let (removed, left) = remove_unreferenced(&mut conn, &blobs).await.unwrap();
+    assert!(owned_blob_removed(&mut conn, &direct).await.unwrap());
     assert_eq!(removed, [parent]);
     assert!(left.is_empty());
     let remaining: i64 = sqlx::query_scalar("SELECT count(*) FROM core.blob_extents")
@@ -2360,4 +2377,79 @@ pub(crate) async fn move_events(
     .await
     .unwrap();
     drive_on(conn, &op, 64, keys).await.unwrap()
+}
+#[devkit::test]
+async fn preview_releases_event_and_material_claims_together(db: devkit::pg::TestDatabase) {
+    for with_material in [false, true] {
+        let mut conn = context(&db).await;
+        let base = if with_material { 10 } else { 20 };
+        let joint = blob(base);
+        let selected = material(&mut conn, &joint).await;
+        let outside = material(&mut conn, &blob(base + 1)).await;
+        let event = reading("preview", base, base, selected, 0);
+        let other = reading("preview", base + 1, base + 1, outside, 0);
+        admit(&mut conn, &batch(vec![event.clone(), other.clone()])).await;
+        let sole = blob(base + 2);
+        let shared = blob(base + 3);
+        sqlx::query(
+            "INSERT INTO core.blobs(hash,size,status) VALUES ($1,3,'present'),($2,3,'present')",
+        )
+        .bind(&sole)
+        .bind(&shared)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO core.event_blobs(event_id,blob) VALUES ($1,$2),($1,$3),($1,$4),($5,$4)",
+        )
+        .bind(event.id.0)
+        .bind(&sole)
+        .bind(&joint)
+        .bind(&shared)
+        .bind(other.id.0)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        let scope = if with_material {
+            Scope::Materials {
+                materials: vec![selected],
+            }
+        } else {
+            events(&[&event])
+        };
+        operation(&operate(&mut conn, Act::Archive, scope.clone(), 1).await);
+        let op = begin(&mut conn, Act::Tombstone, "agent:test", scope)
+            .await
+            .unwrap();
+        let operations = count(&mut conn, "SELECT count(*) FROM core.operations").await;
+        let mut tx = conn.begin().await.unwrap();
+        sqlx::query("SET TRANSACTION READ ONLY")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let preview = compare(&mut tx, &op, 1).await.unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(
+            count(&mut conn, "SELECT count(*) FROM core.operations").await,
+            operations
+        );
+        assert!(preview.refusals.is_empty());
+        assert_eq!(
+            preview.counts.bytes_removed,
+            if with_material { 2 } else { 1 }
+        );
+        assert!(preview.counts.bytes_kept.is_empty());
+        let Ended::Ok { counts, .. } = drive_on(&mut conn, &op, 1, &NoDerivations).await.unwrap()
+        else {
+            panic!("tombstone refused")
+        };
+        assert_eq!(counts.bytes_removed, preview.counts.bytes_removed);
+        assert_eq!(counts.bytes_kept, preview.counts.bytes_kept);
+        let surviving: String = sqlx::query_scalar("SELECT status FROM core.blobs WHERE hash=$1")
+            .bind(&shared)
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(surviving, "present");
+    }
 }
