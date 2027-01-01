@@ -2755,3 +2755,5 @@ async fn a_request_right_after_ready_finds_its_responder(db: devkit::pg::TestDat
     .await;
     assert!(reply.is_ok(), "{:?}", reply.err());
 }
+
+mod native_spool;
