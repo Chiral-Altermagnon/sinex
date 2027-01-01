@@ -9,7 +9,7 @@ use crate::{Error, Result};
 use sinex_model::event_types::coverage::{CoverageCompleteness, CoverageState, SourceCoverage};
 use sinex_model::{Class, EventPayload, KindRef, RunId, Timestamp};
 use sinex_source_core::Binding;
-use sinex_sources::sources::coverage;
+use sinex_sources::sources::request::coverage;
 use sinex_store::{Blobs, bindings};
 use sqlx::PgConnection;
 use std::collections::BTreeMap;
@@ -253,12 +253,12 @@ async fn record(
     observation: SourceCoverage,
 ) -> Result<()> {
     let binding = format!("source.observation:{}", observation.binding);
-    let acquired = coverage::observation_material(observation.clone());
+    let acquired = coverage::REQUEST.material(observation.clone());
     bindings::save(
         conn,
         &bindings::Stored {
             binding: binding.clone(),
-            source: coverage::OBSERVATION.name.into(),
+            source: coverage::REQUEST.spec.name.into(),
             input: acquired.input.locator.clone(),
             key_input: None,
             part: None,
@@ -270,7 +270,7 @@ async fn record(
         conn,
         [
             observation.observed_source.as_str(),
-            coverage::OBSERVATION.name,
+            coverage::REQUEST.spec.name,
         ]
         .into_iter(),
     )
@@ -308,15 +308,15 @@ async fn record(
     let run = match runs.get(&observation.host) {
         Some(run) => *run,
         None => {
-            let version = coverage::OBSERVATION.parser_version.to_string();
+            let version = coverage::REQUEST.spec.parser_version.to_string();
             let run = sinex_store::runs::start(
                 conn,
                 &sinex_store::runs::Manifest {
-                    name: coverage::OBSERVATION.name,
+                    name: coverage::REQUEST.spec.name,
                     kind: "source",
                     version: &version,
                     build: crate::build_identity::current()?,
-                    emits: coverage::OBSERVATION.event_types,
+                    emits: coverage::REQUEST.spec.event_types,
                 },
                 &observation.host,
             )
@@ -328,7 +328,7 @@ async fn record(
     let result = crate::submit::Submitter {
         host: Some(&observation.host),
         writer,
-        source: Arc::new(coverage::observation_source()),
+        source: Arc::new(coverage::REQUEST.source()),
         binding: &binding,
         run,
         material,
