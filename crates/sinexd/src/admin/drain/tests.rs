@@ -89,4 +89,34 @@ async fn drain_resumes_the_saved_binding_and_commits_the_empty_segment(
         ).fetch_all(&mut conn).await.unwrap();
         assert_eq!(components, ["before", "pending"]);
     }
+
+    let before = sinex_store::positions::load(&mut conn, &binding.name)
+        .await
+        .unwrap();
+    let mut rival = sinex_store::bindings::load(&mut conn, &binding.name)
+        .await
+        .unwrap()
+        .unwrap();
+    // The unique index covers recorded keys. An older name predating that
+    // column still resolves through its spelling and can collide at discovery.
+    let alias = root.path().join("old-telemetry");
+    std::os::unix::fs::symlink(&spool, &alias).unwrap();
+    rival.binding = "other-telemetry".into();
+    rival.input = alias.to_str().unwrap().into();
+    rival.key_input = None;
+    sinex_store::bindings::save(&mut conn, &rival)
+        .await
+        .unwrap();
+    let error = command(&binding.name).await.unwrap_err();
+    assert!(
+        error.to_string().contains("several saved bindings match"),
+        "{error}"
+    );
+    assert_eq!(live_stream::segments(&spool).unwrap(), [1]);
+    assert_eq!(
+        sinex_store::positions::load(&mut conn, &binding.name)
+            .await
+            .unwrap(),
+        before
+    );
 }
