@@ -62,8 +62,8 @@ fn changed_declarations_come_with_a_schema_version() {
     assert_eq!(
         (VERSION, declaration_identity()),
         (
-            94,
-            "cea75a0f2c67779902b26dc5409d89139c908c96c5724431b22c8afca5aa49ba"
+            95,
+            "292b7f20061deeafedf5a0bdf8ba32cc8a89bf5aab9e7cdf4e942abff3f8dab8"
         ),
         "the declarations changed: add an upgrade step, then record its version and identity here"
     );

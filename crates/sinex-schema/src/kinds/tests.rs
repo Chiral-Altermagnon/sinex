@@ -90,10 +90,12 @@ async fn already_versioned_compressed_readings_keep_known_schemas_and_references
             .await
             .unwrap();
     assert_eq!(compressed, 1);
+    restore_v94(&mut conn).await;
     assert_eq!(
         crate::apply(&mut conn).await.unwrap(),
-        crate::Applied::Current {
-            version: crate::VERSION
+        crate::Applied::Upgraded {
+            from: 94,
+            to: crate::VERSION
         }
     );
     let after: Value = sqlx::query_scalar(reference_sql)
@@ -109,10 +111,13 @@ async fn already_versioned_compressed_readings_keep_known_schemas_and_references
     let still_compressed:i64=sqlx::query_scalar("SELECT count(*) FROM timescaledb_information.chunks WHERE hypertable_schema='core' AND hypertable_name='events' AND is_compressed").fetch_one(&mut conn).await.unwrap();
     assert_eq!(still_compressed, compressed);
     let mut conflict = known_one.clone();
-    conflict.payload_schema.as_mut().unwrap()["description"] =
-        json!("a conflicting known definition");
+    conflict.payload_schema.as_mut().unwrap()["description"] = json!("An updated explanation");
     let mut newer = current.clone();
     newer.kind.version = 3;
+    register_checked(&mut conn, "sinex", std::slice::from_ref(&conflict))
+        .await
+        .unwrap();
+    conflict.payload_schema.as_mut().unwrap()["minProperties"] = json!(1);
     let error = register_checked(&mut conn, "sinex", &[newer.clone(), conflict])
         .await
         .unwrap_err();
@@ -181,4 +186,147 @@ async fn outside_known_version_one_remains_registered_after_schema_apply(
         load(&mut conn, &[declaration.kind.clone()]).await.unwrap(),
         saved
     );
+}
+
+#[devkit::test]
+async fn contract_upgrade_keeps_versions_and_documents_through_rollback(
+    db: devkit::pg::TestDatabase,
+) {
+    use crate::{Applied, VERSION, apply, initialize};
+    let mut conn = PgConnection::connect(&db.url(None)).await.unwrap();
+    let mut first = KindDeclaration::schemaless(
+        KindRef {
+            name: "fixture.annotated".into(),
+            version: 1,
+        },
+        "fixture".into(),
+        Some(sinex_model::event_types::RecallClass::Act),
+    );
+    first.payload_schema = Some(
+        json!({"type":"object","properties":{"description":{"type":"string","description":"First explanation"}},"additionalProperties":false}),
+    );
+    let mut next = first.clone();
+    next.kind.version += 1;
+    next.payload_schema.as_mut().unwrap()["properties"]["description"]["description"] =
+        json!("Second explanation");
+    register(&mut conn, "fixture", &[first.clone(), next.clone()])
+        .await
+        .unwrap();
+    let original = all(&mut conn).await.unwrap();
+    restore_v94(&mut conn).await;
+    assert!(matches!(
+        initialize(&mut conn, &KindPrefixes::default()).await,
+        Err(crate::Error::UpgradeNeeded { found: 94 })
+    ));
+    let mut changed = 0i64;
+    for (sqlx::types::Json(d), hash) in stored(&mut conn, None).await.unwrap() {
+        assert_eq!(d.document_hash(), hash);
+        assert_eq!(d, original[&d.kind]);
+        changed += i64::from(hash != d.definition_hash());
+    }
+    assert!(changed >= 2);
+    // Inspect just the data step, before the schema ledger records it.
+    // Use a fresh backend. The fixture connection can still have pending
+    // counters for setup and the preceding reverse transaction.
+    let mut probe = PgConnection::connect(&db.url(None)).await.unwrap();
+    let mut tx = probe.begin().await.unwrap();
+    crate::upgrades::Step::KindContracts
+        .run(&mut tx)
+        .await
+        .unwrap();
+    let writes: Vec<(String, String, i64, i64, i64)> = sqlx::query_as(
+        "SELECT schemaname::text,relname::text,n_tup_ins,n_tup_upd,n_tup_del
+         FROM pg_stat_xact_user_tables WHERE n_tup_ins+n_tup_upd+n_tup_del > 0",
+    )
+    .fetch_all(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(
+        writes,
+        vec![("registry".into(), "event_types".into(), 0, changed, 0)]
+    );
+    tx.rollback().await.unwrap();
+    assert_eq!(
+        apply(&mut conn).await.unwrap(),
+        Applied::Upgraded {
+            from: 94,
+            to: VERSION
+        }
+    );
+    assert_eq!(
+        initialize(&mut conn, &KindPrefixes::default())
+            .await
+            .unwrap(),
+        Applied::Current { version: VERSION }
+    );
+    assert_eq!(original, all(&mut conn).await.unwrap());
+    let mut edit = first.clone();
+    edit.payload_schema.as_mut().unwrap()["properties"]["description"]["description"] =
+        json!("New explanation");
+    assert_eq!(
+        register(&mut conn, "fixture", std::slice::from_ref(&edit))
+            .await
+            .unwrap(),
+        vec![(first.kind.clone(), first.definition_hash())]
+    );
+    let mut invalid = edit.clone();
+    invalid.payload_schema.as_mut().unwrap()["title"] = json!(17);
+    assert_eq!(edit.definition_hash(), invalid.definition_hash());
+    assert!(validator(&invalid).is_err());
+    edit.payload_schema.as_mut().unwrap()["properties"]["description"]["type"] = json!("integer");
+    assert!(register(&mut conn, "fixture", &[edit]).await.is_err());
+    next.kind.version += 1;
+    register(&mut conn, "fixture", std::slice::from_ref(&next))
+        .await
+        .unwrap();
+    restore_v94(&mut conn).await;
+    apply(&mut conn).await.unwrap();
+    let mut expected = original;
+    expected.insert(next.kind.clone(), next);
+    assert_eq!(expected, all(&mut conn).await.unwrap());
+    assert!(sqlx::query("UPDATE registry.event_types SET definition_hash='changed' WHERE name='fixture.annotated'").execute(&mut conn).await.is_err());
+}
+
+#[devkit::test]
+async fn contract_upgrade_rejects_an_unverified_document_without_advancing(
+    db: devkit::pg::TestDatabase,
+) {
+    let mut conn = PgConnection::connect(&db.url(None)).await.unwrap();
+    restore_v94(&mut conn).await;
+    sqlx::raw_sql(
+        "ALTER TABLE registry.event_types DISABLE TRIGGER keep_definition;
+        UPDATE registry.event_types SET definition_hash='different' WHERE name='command.imported';
+        ALTER TABLE registry.event_types ENABLE TRIGGER keep_definition",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    assert!(
+        crate::apply(&mut conn)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("definition_conflict")
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i32>("SELECT max(version) FROM sinex_schema.applied")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap(),
+        94
+    );
+}
+
+// Subsequent builds may add declarations or edit bundled comments. Exercise
+// this release's guarded reversal when available, otherwise construct the
+// predecessor fixture using the declarations present in the test database.
+async fn restore_v94(conn: &mut PgConnection) {
+    let identity = crate::schema_identity(94, KindDeclaration::document_hash);
+    if crate::VERSION == 95 && identity == crate::test_support::V94 {
+        crate::test_support::restore_v94(conn).await.unwrap();
+    } else {
+        crate::test_support::before_kind_contracts(conn, &identity)
+            .await
+            .unwrap();
+    }
 }

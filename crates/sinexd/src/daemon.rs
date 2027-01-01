@@ -281,7 +281,7 @@ pub(crate) async fn run(o: Options) -> Result<()> {
 }
 
 async fn serve(
-    o: Options,
+    mut o: Options,
     blobs: Blobs,
     stop: watch::Receiver<bool>,
     tasks: &mut Tasks,
@@ -306,14 +306,17 @@ async fn serve(
     crate::catalog::install_built_in_sources(&mut writer_conn).await?;
     for grant in o
         .producer_grants
-        .values()
-        .filter_map(|grant| grant.write.as_ref())
+        .values_mut()
+        .filter_map(|grant| grant.write.as_mut())
     {
-        sinex_store::source_declarations::register(&mut writer_conn, &grant.source_declarations)
-            .await
-            .map_err(|error| {
-                Error::internal(format!("registering configured source catalog: {error}"))
-            })?;
+        sinex_store::source_declarations::register_configured(
+            &mut writer_conn,
+            &mut grant.source_declarations,
+        )
+        .await
+        .map_err(|error| {
+            Error::internal(format!("registering configured source catalog: {error}"))
+        })?;
     }
     // The configured derivations run in the runner, keyed and per-event
     // (screen text included).
