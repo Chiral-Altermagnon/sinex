@@ -372,7 +372,20 @@ impl Reader for Segments {
             Err(e) if self.staged.is_none() && e.kind() == io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(DriverError::file(&self.spool, e)),
         };
+        // Local rotation numbers are consecutive. Advancing past a missing
+        // file would let cleanup delete it unread if it returns. A committed
+        // segment itself can already be retired, and a stage can be a subset.
+        let mut last = previous.material.map(|_| previous.segment);
         for &segment in present.iter().filter(|&&s| s >= previous.segment) {
+            if self.staged.is_none()
+                && let Some(expected) = last.and_then(|index| index.checked_add(1))
+                && segment > expected
+            {
+                return Err(DriverError::Read(format!(
+                    "spool segment {expected} is missing"
+                )));
+            }
+            last = Some(segment);
             let later = present.last().is_some_and(|&last| last > segment);
             let closed = later
                 || match access.metadata(&self.spool.join(marker(segment))) {
@@ -396,13 +409,9 @@ impl Reader for Segments {
                 host: self.input.host.clone(),
                 framer: crate::Framer::incremental(pcapng::frame_active),
             };
-            let eof = if closed {
-                crate::Framer::incremental(pcapng::frame)
-            } else {
-                file.framer
-            };
+            let closed_eof = closed.then(|| crate::Framer::incremental(pcapng::frame));
             let mut acquired =
-                file.acquire_spooled(clock, &inner, &mut self.read, access, eof, closed)?;
+                file.acquire_spooled(clock, &inner, &mut self.read, access, closed_eof)?;
             acquired.input = self.input.clone();
             let Some(material) = acquired.material.as_mut() else {
                 if acquired.observation.unavailable.is_none() && later {
