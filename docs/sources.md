@@ -145,7 +145,7 @@ A database Sinex polls is captured as rows read in one committed read transactio
 
 A file, archive or package the operator hands to Sinex (`stage`, `import`, a file drop) is stored byte-for-byte as received.
 
-- An account archive is stored as the archive, not as extracted files.
+- Sinex retains the complete account archive. Each CSV member starts with its own parser state, even when two members have the same name. A split or resumed member carries its header into the next part.
 - A standalone SQLite file staged with a declared export format (for example, `messenger-sqlite`) is kept as received. The stage commits the image before it reads the rows from that same private copy. Events cite the rows part, whose `acquisition_material` names the image. A retry verifies the input against that image and reuses its material ID. A new stage gets a new ID even when it shares stored bytes with the first. The provider's message ID identifies a repeated record.
 - A nonempty write-ahead log makes the main file alone insufficient as a standalone export. Supply a closed, consolidated export. Live bindings and continuously watched formats such as Chromium and Atuin read committed rows, including WAL entries, without saving a database image.
 - A vendor package with a SQLite member is stored whole, and the member's rows are read into a rows part the same way.
@@ -165,9 +165,10 @@ Each source declares one change model: append-only; rewritten and trimmed by its
 A directory capture (a notes vault selection, a document root, a device's file tree, an application's state directory that is not a database) is stored as a POSIX PAX tar material, because tar is a standard container whose extended headers carry every file property a restore needs and whose members other tools can read.
 
 - Members carry raw byte file names (no UTF-8 conversion), mode, owner, nanosecond times, extended attributes, POSIX ACLs and sparse-file maps in PAX headers.
-- Record offsets are member offsets in the tar stream; the [`hashed-blobs` crate](https://github.com/Sinity/polylogue-sinex-common/blob/master/crates/hashed-blobs/README.md) provides member access.
+- A record's material ID and byte offset select its manifest member. For a directory capture this offset starts the file data in the PAX tar. The member length counts packed bytes. Document capture and replay stream the logical file in bounded chunks, including zeroes in holes when computing size, type and digest.
+- An imported ZIP or tar keeps its original container separately. A parsed record's offset addresses its decoded part. The manifest identifies the archive member by its name and index, so a reader can use the same stored range access without seeking into a compressed stream.
 - A running reader uses one sorted listing across the parts of a walk. A change behind the current part belongs to the next walk. File reads still check the opened file against its listed facts. The reader skips excluded subtrees before descent and retains their earlier file facts and removal locations.
-- An unreadable entry is recorded as an entry failure with its error, never omitted and never read as removed. A failed subtree cannot establish that its members disappeared.
+- An unreadable entry is recorded as an entry failure with its error, never omitted and never read as removed. A failed subtree cannot establish that its members disappeared. A symbolic link encountered below the root is reported without following it. It cannot prove the disappearance of a file or subtree previously seen there.
 - An unchanged file is not read or stored again after a restart, and a file removed while Sinex was down is still recorded as removed.
 - GNU tar is the independent restore oracle in tests: extracting the material with GNU tar reproduces names, bytes, extended attributes, ACLs and sparse layout.
 - **Located and metadata-only roots.** A declared Downloads root keeps file facts and media type for video and audio without their bytes, and a library root can name trees (re-downloadable game files, recognized Ollama blobs) whose files keep only file facts and locations. Their listing members are read like any other, and the selection removes no bytes the store already holds ([held and located files](materials.md#held-and-located-files)).
