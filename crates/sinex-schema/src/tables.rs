@@ -156,6 +156,8 @@ $$"#;
 // retain the declared digest. A bucket per 128 adjacent sequence
 // numbers puts a cast on nearby leaves. Pointer keys include the session
 // and UTC logged_at string, so use its minute for the same purpose.
+// A native journal cursor starts with the sequence ID and hexadecimal
+// sequence number. Ignore its last two digits to group 256 neighbours.
 // Never derive a bucket from arrival time. Bucket collisions affect
 // locality only: the full digest follows. Never project sealed fields.
 // The first entry is for inserts. Probe both it and the unprefixed form
@@ -176,6 +178,12 @@ RETURNS bytea[] LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
     THEN ARRAY[decode('04', 'hex')
                || substring(sha256(convert_to((body->>'session') || ':' ||
                     left(body->>'logged_at', 16), 'UTF8')) FROM 1 FOR 4)
+               || decode(key, 'hex'), decode('00' || key, 'hex')]
+    WHEN kind = 'journal.entry' AND length(key) = 64 AND key COLLATE "C" ~ '^[0-9a-f]{64}$'
+         AND body->>'cursor' COLLATE "C" ~ '^s=[0-9a-f]{32};i=[0-9a-f]{1,16};'
+    THEN ARRAY[decode('04', 'hex')
+               || substring(sha256(convert_to(left(split_part(body->>'cursor', ';', 1)
+                    || ';i=' || lpad(substr(split_part(body->>'cursor', ';', 2), 3), 16, '0'), -2), 'UTF8')) FROM 1 FOR 4)
                || decode(key, 'hex'), decode('00' || key, 'hex')]
     ELSE ARRAY[core.encode_equivalence_key(key)]
   END
@@ -201,6 +209,16 @@ const QUERY_CURSOR_KEY: &str = "CREATE TABLE core.query_cursor_key (
 
 pub(crate) const MATCHES_KIND: &str = include_str!("matches_kind.sql");
 
+// A null array means no comparison needs event history. STRICT keeps
+// Timescale chunk planning off that path. Read all needed hashes together
+// so a run of confirmations decompresses each matching batch only once.
+pub(crate) const HEAD_HASHES: &str = r#"CREATE OR REPLACE FUNCTION core.head_hashes(ids uuid[])
+RETURNS TABLE(id uuid, source text, event_type text, record_hash bytea)
+LANGUAGE sql STABLE STRICT AS $$
+  SELECT e.id, e.source, e.event_type, e.record_hash
+  FROM core.events e WHERE e.id = ANY(ids)
+$$"#;
+
 /// One live reading per equivalence key.
 const LIVE_EQUIVALENCE: &str = "CREATE TABLE core.live_equivalence (
   source text NOT NULL,
@@ -208,9 +226,13 @@ const LIVE_EQUIVALENCE: &str = "CREATE TABLE core.live_equivalence (
   equivalence_key bytea NOT NULL,
   event_id uuid NOT NULL,
   reading_order bigint NOT NULL,
-  record_hash bytea NOT NULL,
+  record_hash bytea,
   PRIMARY KEY (source, event_type, equivalence_key)
 )";
+// Smaller new rows would otherwise fit singly into the remaining space
+// of many old pages, logging a full page image for nearly every insert.
+pub(crate) const LIVE_HEAD_FILLFACTOR: &str =
+    "ALTER TABLE core.live_equivalence SET (fillfactor=99)";
 const LIVE_EQUIVALENCE_EVENT: &str =
     "CREATE INDEX live_equivalence_event ON core.live_equivalence (event_id)";
 
@@ -335,7 +357,9 @@ pub(crate) fn tables(c: &Checks) -> Vec<String> {
   CONSTRAINT output_index_in_range CHECK (output_index >= 0),
   PRIMARY KEY (material_id, record_offset, event_type, output_index)
 )".into(),
+        HEAD_HASHES.into(),
         LIVE_EQUIVALENCE.into(),
+        LIVE_HEAD_FILLFACTOR.into(),
         // Found by event: removal of live readings, and readings at a location.
         LIVE_EQUIVALENCE_EVENT.into(),
         "CREATE INDEX live_locations_event ON core.live_locations (event_id)".into(),
