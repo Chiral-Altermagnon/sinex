@@ -10,12 +10,9 @@ use serde_json::{Map, Value};
 use sinex_model::Class;
 use sinex_model::Timestamp;
 use sinex_model::event_types::health::HealthRecord;
-use sinex_source_core::drivers::export_archive::{ExportArchive, Framing, PART_BYTES};
-use sinex_source_core::registry::{DeclaredSource, Expectation, Intake, Shape, SourceSpec};
-use sinex_source_core::{
-    Framer, RecordContext, RecordError, RecordResult, Stateless, StatelessParser,
-};
-use std::path::PathBuf;
+use sinex_source_core::drivers::export_archive::Framing;
+use sinex_source_core::registry::{Expectation, Intake, Shape, SourceSpec};
+use sinex_source_core::{Framer, RecordContext, RecordError, RecordResult, StatelessParser};
 
 pub const SPEC: SourceSpec = SourceSpec {
     name: "google.fit",
@@ -94,21 +91,8 @@ impl StatelessParser for FitParser {
     }
 }
 
-pub fn source() -> DeclaredSource<Stateless<FitParser>> {
-    DeclaredSource {
-        spec: SPEC,
-        parser: Stateless(FitParser),
-    }
-}
-
-pub fn driver(path: PathBuf, host: String) -> ExportArchive {
-    ExportArchive {
-        path,
-        host,
-        select: |m| m.contains("/Fit/All Data/") && m.ends_with(".json"),
-        framing: Framing::JsonArray("/Data Points"),
-        part_bytes: PART_BYTES,
-    }
+pub fn select(m: &str) -> bool {
+    m.contains("/Fit/All Data/") && m.ends_with(".json")
 }
 
 #[cfg(test)]

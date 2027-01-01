@@ -12,10 +12,9 @@
 use super::cells::{CELL, Cell};
 use sinex_model::Class;
 use sinex_model::event_types::account::{ActionRecorded, VideoSearched, VideoWatched};
-use sinex_source_core::drivers::export_archive::{ExportArchive, Framing, PART_BYTES};
-use sinex_source_core::registry::{DeclaredSource, Expectation, Intake, Shape, SourceSpec};
-use sinex_source_core::{Framer, RecordError, Stateless, StatelessParser};
-use std::path::PathBuf;
+use sinex_source_core::drivers::export_archive::Framing;
+use sinex_source_core::registry::{Expectation, Intake, Shape, SourceSpec};
+use sinex_source_core::{Framer, RecordError, StatelessParser};
 
 pub const MY_ACTIVITY: SourceSpec = SourceSpec {
     name: "google.my-activity",
@@ -180,20 +179,6 @@ pub fn video_id(url: &str) -> Option<String> {
     id.filter(|i| !i.is_empty())
 }
 
-pub fn my_activity() -> DeclaredSource<Stateless<MyActivityParser>> {
-    DeclaredSource {
-        spec: MY_ACTIVITY,
-        parser: Stateless(MyActivityParser),
-    }
-}
-
-pub fn youtube() -> DeclaredSource<Stateless<YouTubeParser>> {
-    DeclaredSource {
-        spec: YOUTUBE,
-        parser: Stateless(YouTubeParser),
-    }
-}
-
 /// Google writes the file as `MyActivity.html` under `My Activity/<service>/`,
 /// and as `My Activity.html` under some products' own `My Activity/` folder.
 pub fn select_my_activity(member: &str) -> bool {
@@ -205,26 +190,6 @@ pub fn select_youtube(member: &str) -> bool {
     member.contains("/history/")
         && member.contains("YouTube")
         && (member.ends_with("watch-history.html") || member.ends_with("search-history.html"))
-}
-
-pub fn my_activity_driver(path: PathBuf, host: String) -> ExportArchive {
-    ExportArchive {
-        path,
-        host,
-        select: select_my_activity,
-        framing: Framing::Delimited(CELL),
-        part_bytes: PART_BYTES,
-    }
-}
-
-pub fn youtube_driver(path: PathBuf, host: String) -> ExportArchive {
-    ExportArchive {
-        path,
-        host,
-        select: select_youtube,
-        framing: Framing::Delimited(CELL),
-        part_bytes: PART_BYTES,
-    }
 }
 
 #[cfg(test)]

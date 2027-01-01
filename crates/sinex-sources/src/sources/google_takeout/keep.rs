@@ -7,10 +7,9 @@ use serde_json::{Map, Value};
 use sinex_model::Class;
 use sinex_model::event_types::account::{NoteItem, NoteObserved};
 use sinex_model::json::JsonExt;
-use sinex_source_core::drivers::export_archive::{ExportArchive, Framing, PART_BYTES};
-use sinex_source_core::registry::{DeclaredSource, Expectation, Intake, Shape, SourceSpec};
-use sinex_source_core::{Framer, RecordError, Stateless, StatelessParser};
-use std::path::PathBuf;
+use sinex_source_core::drivers::export_archive::Framing;
+use sinex_source_core::registry::{Expectation, Intake, Shape, SourceSpec};
+use sinex_source_core::{Framer, RecordError, StatelessParser};
 
 pub const SPEC: SourceSpec = SourceSpec {
     name: "google.keep",
@@ -98,25 +97,8 @@ impl StatelessParser for KeepParser {
     }
 }
 
-pub fn source() -> DeclaredSource<Stateless<KeepParser>> {
-    DeclaredSource {
-        spec: SPEC,
-        parser: Stateless(KeepParser),
-    }
-}
-
 pub fn select(member: &str) -> bool {
     member.contains("/Keep/") && member.ends_with(".json")
-}
-
-pub fn driver(path: PathBuf, host: String) -> ExportArchive {
-    ExportArchive {
-        path,
-        host,
-        select,
-        framing: Framing::Whole,
-        part_bytes: PART_BYTES,
-    }
 }
 
 #[cfg(test)]
