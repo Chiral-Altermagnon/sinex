@@ -586,14 +586,22 @@ async fn rediscovery_keeps_location_admissions_and_progress(db: devkit::pg::Test
     )
     .await
     .unwrap();
-    let saved = saved(&mut context.read_conn, &url, "h").await.unwrap();
-    let (_, plan) = plan_with_saved(&configuration, "h", &saved).unwrap();
-    let planned = plan.bindings;
-    assert_eq!(planned[0].1.name, original.name);
-    let readers = planned
-        .into_iter()
-        .map(|(format, binding)| BindingReader::new(format, binding).unwrap())
-        .collect();
+    let mut bindings = Bindings::default();
+    plan_pass(&mut context, &url, &mut bindings, &configuration).await;
+    assert_eq!(bindings.readers[0].binding.input, alias);
+
+    // Keep the original file configured and move only the saved alias.
+    let other = root.path().join("unrelated");
+    std::fs::write(&other, b": 1700000001:0;echo unrelated\n").unwrap();
+    std::fs::remove_file(&alias).unwrap();
+    symlink(&other, &alias).unwrap();
+    plan_pass(&mut context, &url, &mut bindings, &configuration).await;
+    assert_eq!(bindings.readers.len(), 1);
+    let resumed = &bindings.readers[0].binding;
+    assert_eq!(resumed.name, original.name);
+    assert_eq!(resumed.input, history);
+    assert_eq!(resumed.key_input, original.key_input);
+    let readers = std::mem::take(&mut bindings.readers);
     binding_reader::once(
         &mut context.read_conn,
         &context.blobs,
@@ -616,7 +624,116 @@ async fn rediscovery_keeps_location_admissions_and_progress(db: devkit::pg::Test
             .unwrap(),
         position
     );
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&history)
+        .unwrap()
+        .write_all(b": 1700000002:0;echo after-move\n")
+        .unwrap();
+    plan_pass(&mut context, &url, &mut bindings, &configuration).await;
+    binding_reader::once(
+        &mut context.read_conn,
+        &context.blobs,
+        &context.writer,
+        bindings.readers,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        imported_commands(&mut context.read_conn).await,
+        ["echo synthetic", "echo after-move"]
+    );
     context.close().await.unwrap();
+}
+
+#[devkit::test]
+fn unrecorded_alias_change_decides_first_sight_again() {
+    use std::os::unix::fs::symlink;
+    let root = tempfile::tempdir().unwrap();
+    let alias = root.path().join("alias");
+    let history = root.path().join("history");
+    let other = root.path().join("other");
+    std::fs::write(&history, b"").unwrap();
+    std::fs::write(&other, b"").unwrap();
+    symlink(&history, &alias).unwrap();
+    let configuration = config(json!({"discovery":{"inputs":{"zsh":[alias]}}}));
+    let mut bindings = Bindings::default();
+    let first = FirstSight::default();
+    let mut coverage = Coverage::default();
+    let mut unseen = bindings.extend(&configuration, "h", &[], &first, &mut coverage);
+    let (format, original) = unseen.pop().unwrap();
+    let mut reader = BindingReader::new(format, original.clone()).unwrap();
+    reader.start_from(Some(json!({"offset":17})));
+    bindings.readers.push(reader);
+    std::fs::remove_file(&alias).unwrap();
+    symlink(&other, &alias).unwrap();
+    let unseen = bindings.extend(&configuration, "h", &[], &first, &mut coverage);
+    assert!(bindings.readers.is_empty());
+    assert_eq!(unseen.len(), 1);
+    assert_eq!(unseen[0].1.name, original.name);
+    assert_ne!(unseen[0].1.key_input, original.key_input);
+}
+
+#[devkit::test]
+async fn failed_replacement_retires_the_live_reader_and_retries_the_saved_name(
+    db: devkit::pg::TestDatabase,
+) {
+    use std::os::unix::fs::symlink;
+    let root = tempfile::tempdir().unwrap();
+    let repo = root.path().join("repo");
+    let alias = root.path().join("alias");
+    std::fs::create_dir(&repo).unwrap();
+    symlink(&repo, &alias).unwrap();
+    let format = sources::format("github").unwrap();
+    let mut settings = Settings::new("h");
+    settings.class = Some(sinex_model::Class::Guarded);
+    settings.options = json!({"token_file": root.path().join("fixture")});
+    let original = format.plan(&alias, &settings).unwrap().remove(0);
+    let name = original.name.clone();
+    let saved = [SavedBinding::from(original)];
+    let first = FirstSight {
+        recorded: [name.clone()].into_iter().collect(),
+        ..FirstSight::default()
+    };
+    let mut bindings = Bindings::default();
+    let mut coverage = Coverage::default();
+    // Construct readers only. No provider request or credential is needed.
+    let proposal = |settings: &Settings| {
+        let binding = format.plan(&repo, settings).unwrap().remove(0);
+        discovery::reconcile([(format, binding)], &saved)
+    };
+    bindings.install(proposal(&settings), &first, &mut coverage);
+    assert_eq!(bindings.readers[0].binding.input, alias);
+    std::fs::remove_file(&alias).unwrap();
+    // The provider cannot initialise without its token_file option.
+    let mut invalid = settings.clone();
+    invalid.options = Value::Null;
+    bindings.install(proposal(&invalid), &first, &mut coverage);
+    assert!(bindings.readers.is_empty());
+    let mut context = open_context(&db.url(None), &root.path().join("store")).await;
+    flush_coverage(&mut context, &mut coverage).await;
+    assert!(coverage.has_reading(&name, "h"));
+    let shown: Value = sqlx::query_scalar(
+        "SELECT payload FROM core.visible_events WHERE event_type='source.coverage'",
+    )
+    .fetch_one(&mut context.read_conn)
+    .await
+    .unwrap();
+    assert_eq!(shown, json!({"withheld":"guarded"}));
+    coverage.end(&mut context.read_conn).await.unwrap();
+    context.close().await.unwrap();
+    let mut coverage = Coverage::default();
+    let error = bindings.status.lock().unwrap().failures[&name]
+        .error
+        .clone();
+    assert!(!error.contains("token_file"));
+    assert!(!error.contains(&repo.display().to_string()));
+    bindings.install(proposal(&settings), &first, &mut coverage);
+    assert_eq!(bindings.readers.len(), 1);
+    assert_eq!(bindings.readers[0].binding.name, name);
+    assert_eq!(bindings.readers[0].binding.input, repo);
+    assert_eq!(bindings.readers[0].binding.settings.class, settings.class);
+    assert!(!bindings.status.lock().unwrap().failures.contains_key(&name));
 }
 
 #[devkit::test]
@@ -832,21 +949,10 @@ fn read_failure_status_keeps_the_cause_without_quoting_the_source() {
     assert_eq!(cursor.since, denied.since);
 }
 
-/// Plan `configuration` once, admit the coverage it observed, and return the
-/// live spotify coverage readings as binding and state.
-async fn admit(
+async fn flush_coverage(
     context: &mut crate::reader_context::ReaderContext,
-    bindings: &mut Bindings,
-    coverage: &mut binding_reader::coverage::Coverage,
-    configuration: &Config,
-) -> Vec<(String, String)> {
-    bindings.extend(
-        configuration,
-        "h",
-        &[],
-        &all_positioned(configuration, &[]),
-        coverage,
-    );
+    coverage: &mut Coverage,
+) {
     let mut errors = Vec::new();
     coverage
         .flush(
@@ -862,6 +968,24 @@ async fn admit(
         .filter_map(|(source, result)| result.err().map(|error| format!("{source}: {error}")))
         .collect();
     assert!(errors.is_empty(), "{errors:?}");
+}
+
+/// Plan `configuration` once, admit the coverage it observed, and return the
+/// live spotify coverage readings as binding and state.
+async fn admit(
+    context: &mut crate::reader_context::ReaderContext,
+    bindings: &mut Bindings,
+    coverage: &mut binding_reader::coverage::Coverage,
+    configuration: &Config,
+) -> Vec<(String, String)> {
+    bindings.extend(
+        configuration,
+        "h",
+        &[],
+        &all_positioned(configuration, &[]),
+        coverage,
+    );
+    flush_coverage(context, coverage).await;
     sqlx::query_as(
         "SELECT e.payload->>'binding', e.payload->>'state' FROM core.events e
          WHERE e.event_type='source.coverage' AND e.payload->>'observed_source'='media.spotify-history'
